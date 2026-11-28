@@ -8,9 +8,11 @@ from tkinter import font as tkfont
 from tkinter import ttk, filedialog, messagebox, simpledialog
 
 APP = "LifeTools"
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 APP_USER_MODEL_ID = "JPascalH.LifeTools"
 REPO = "JPascalH/LifeTools"
+MANUS_INVITATION_URL = "https://manus.im/invitation/8ZKZBGF8HRBT?utm_source=invitation&utm_medium=social&utm_campaign=copy_link"
+FEEDBACK_EMAIL = "jaidenpascal@outlook.com"
 
 try:
     from cryptography.fernet import Fernet, InvalidToken
@@ -396,14 +398,15 @@ class LifeTools(tk.Tk):
         style.configure("Status.TLabel", background=self.app_bg, foreground=self.accent, font=("Segoe UI", 9, "bold"))
         style.configure("CardTitle.TLabel", background=self.card_bg, foreground=self.title_fg, font=("Segoe UI", 12, "bold"))
         style.configure("CardSub.TLabel", background=self.card_bg, foreground=self.muted_fg, font=("Segoe UI", 10))
+        style.configure("Link.CardSub.TLabel", background=self.card_bg, foreground=self.accent, font=("Segoe UI", 10, "underline"))
         style.configure("TButton", padding=(14, 9), font=("Segoe UI", 10))
         style.configure("Accent.TButton", background=self.accent, foreground="#111111" if self.dark_mode else "#ffffff", padding=(16, 10), font=("Segoe UI", 10, "bold"))
         style.map("Accent.TButton", background=[("active", "#83d8ff" if self.dark_mode else "#106ebe")])
         style.configure("SidebarHead.TLabel", background=self.card_bg, foreground=self.muted_fg, font=("Segoe UI", 8, "bold"))
         style.configure("SidebarFoot.TLabel", background=self.card_bg, foreground=self.muted_fg, font=("Segoe UI", 9))
-        style.configure("Nav.TButton", anchor="w", padding=(12, 10), background=self.card_bg, foreground=self.text_fg, font=("Segoe UI", 10))
+        style.configure("Nav.TButton", anchor="w", padding=(12, 8), background=self.card_bg, foreground=self.text_fg, font=("Segoe UI", 10))
         style.map("Nav.TButton", background=[("active", "#3b3b3b" if self.dark_mode else "#e8eef5")], foreground=[("active", self.text_fg)])
-        style.configure("NavActive.TButton", anchor="w", padding=(12, 10), background=self.card_bg, foreground=self.accent, font=("Segoe UI", 10, "bold"))
+        style.configure("NavActive.TButton", anchor="w", padding=(12, 8), background=self.card_bg, foreground=self.accent, font=("Segoe UI", 10, "bold"))
         style.map("NavActive.TButton", background=[("active", "#3b3b3b" if self.dark_mode else "#e8eef5")], foreground=[("active", self.accent)])
         style.configure("TCheckbutton", background=self.app_bg, foreground=self.text_fg, font=("Segoe UI", 10))
         style.configure("Card.TCheckbutton", background=self.card_bg, foreground=self.text_fg, font=("Segoe UI", 10))
@@ -458,7 +461,7 @@ class LifeTools(tk.Tk):
         sidebar = ttk.Frame(main, style="Sidebar.TFrame", padding=12, width=205)
         sidebar.pack(side="left", fill="y", padx=(0, 14))
         sidebar.pack_propagate(False)
-        ttk.Label(sidebar, text=tr(self.lang, "ARBEITSBEREICH", "WORKSPACE"), style="SidebarHead.TLabel").pack(anchor="w", padx=8, pady=(8, 12))
+        ttk.Label(sidebar, text=tr(self.lang, "ARBEITSBEREICH", "WORKSPACE"), style="SidebarHead.TLabel").pack(anchor="w", padx=8, pady=(6, 8))
         content = ttk.Frame(main)
         content.pack(side="left", fill="both", expand=True)
 
@@ -468,6 +471,7 @@ class LifeTools(tk.Tk):
             ("expenses", "Ausgaben", "Expenses", "exp_tab"),
             ("vault", "Notfallordner", "Emergency vault", "safe_tab"),
             ("files", "Dateiwerkzeuge", "File tools", "file_tab"),
+            ("feedback", "Feedback & Manus", "Feedback & Manus", "feedback_tab"),
             ("settings", "Einstellungen", "Settings", "settings_tab"),
         ]
         self.nav_buttons = {}
@@ -476,7 +480,7 @@ class LifeTools(tk.Tk):
         for key, de_title, en_title, attr in pages:
             title = tr(self.lang, de_title, en_title)
             button = ttk.Button(sidebar, text=title, style="Nav.TButton", command=lambda page=key: self.show_page(page))
-            button.pack(fill="x", pady=3)
+            button.pack(fill="x", pady=2)
             self.nav_buttons[key] = button
             page = ttk.Frame(content)
             page.grid(row=0, column=0, sticky="nsew")
@@ -487,10 +491,10 @@ class LifeTools(tk.Tk):
             setattr(self, attr, body)
 
         content.grid_rowconfigure(0, weight=1); content.grid_columnconfigure(0, weight=1)
-        ttk.Separator(sidebar).pack(fill="x", padx=8, pady=(16, 10), side="bottom")
-        ttk.Label(sidebar, text=tr(self.lang, f"Version {VERSION}\nDeine Daten bleiben lokal.", f"Version {VERSION}\nYour data stays on this PC."), style="SidebarFoot.TLabel", justify="left").pack(side="bottom", anchor="w", padx=8, pady=(0, 8))
+        ttk.Separator(sidebar).pack(fill="x", padx=8, pady=(8, 6), side="bottom")
+        ttk.Label(sidebar, text=tr(self.lang, f"Version {VERSION}\nDeine Daten bleiben lokal.", f"Version {VERSION}\nYour data stays on this PC."), style="SidebarFoot.TLabel", justify="left").pack(side="bottom", anchor="w", padx=8, pady=(0, 4))
 
-        self.build_home(); self.build_reminders(); self.build_expenses(); self.build_vault(); self.build_files(); self.build_settings()
+        self.build_home(); self.build_reminders(); self.build_expenses(); self.build_vault(); self.build_files(); self.build_feedback(); self.build_settings()
         self.show_page("home")
         self.bind_all("<MouseWheel>", self.scroll_active_page, add="+")
         self.bind_all("<Button-4>", self.scroll_active_page, add="+")
@@ -942,6 +946,81 @@ class LifeTools(tk.Tk):
                 shutil.move(str(src),str(dest));moved+=1
             except Exception as exc:errors.append(f"{src.name}: {exc}")
         self.preview_downloads();messagebox.showinfo(APP,tr(self.lang,f"{moved} Datei(en) verschoben.",f"Moved {moved} file(s).")+("\n"+"\n".join(errors[:10]) if errors else ""))
+
+    def build_feedback(self):
+        page = ttk.Frame(self.feedback_tab, padding=20); page.pack(fill="both", expand=True)
+        ttk.Label(page, text=tr(self.lang, "Feedback & Manus", "Feedback & Manus"), style="Title.TLabel").pack(anchor="w", pady=(0, 12))
+
+        invitation = self.rounded_panel(page, padding=18, pady=(0, 12))
+        ttk.Label(invitation, text=tr(self.lang, "Manus-Einladung", "Manus invitation"), style="CardTitle.TLabel").pack(anchor="w")
+        invitation_intro = ttk.Label(invitation, text=tr(self.lang, "Öffne oder kopiere deinen persönlichen Manus-Einladungslink. Prüfe die aktuellen Teilnahmebedingungen und die Verfügbarkeit zusätzlicher Credits bei Manus.", "Open or copy your personal Manus invitation link. Check eligibility and the availability of additional credits with Manus."), style="CardSub.TLabel", wraplength=820)
+        invitation_intro.pack(anchor="w", pady=(5, 8)); self.responsive_wrap(invitation, invitation_intro)
+        self.manus_invitation_label = ttk.Label(invitation, text=MANUS_INVITATION_URL, style="Link.CardSub.TLabel", wraplength=820, cursor="hand2")
+        self.manus_invitation_label.pack(anchor="w", fill="x", pady=(0, 10))
+        self.manus_invitation_label.bind("<Button-1>", lambda _event: self.open_manus_invitation())
+        self.responsive_wrap(invitation, self.manus_invitation_label)
+        invitation_actions = ttk.Frame(invitation, style="Card.TFrame"); invitation_actions.pack(anchor="w", fill="x")
+        self.round_button(invitation_actions, text=tr(self.lang, "Einladung öffnen", "Open invitation"), command=self.open_manus_invitation, style="Accent.TButton").pack(side="left", padx=(0, 8))
+        self.round_button(invitation_actions, text=tr(self.lang, "Link kopieren", "Copy link"), command=self.copy_manus_invitation).pack(side="left")
+        self.manus_link_status = ttk.Label(invitation, text="", style="CardSub.TLabel", wraplength=820)
+        self.manus_link_status.pack(anchor="w", pady=(8, 0)); self.responsive_wrap(invitation, self.manus_link_status)
+
+        feedback = self.rounded_panel(page, padding=18, pady=0)
+        ttk.Label(feedback, text=tr(self.lang, "Fehler melden oder Idee teilen", "Report a problem or share an idea"), style="CardTitle.TLabel").pack(anchor="w")
+        feedback_intro = ttk.Label(feedback, text=tr(self.lang, "Wähle einen Typ und beschreibe deine Rückmeldung (max. 2.000 Zeichen). LifeTools öffnet einen E-Mail-Entwurf an jaidenpascal@outlook.com; du kannst ihn vor dem Senden prüfen und ändern. Es wird nichts automatisch verschickt.", "Choose a category and describe your feedback (max. 2,000 characters). LifeTools opens an email draft to jaidenpascal@outlook.com; review or edit it before sending. Nothing is sent automatically."), style="CardSub.TLabel", wraplength=820)
+        feedback_intro.pack(anchor="w", pady=(5, 10)); self.responsive_wrap(feedback, feedback_intro)
+        category_row = ttk.Frame(feedback, style="Card.TFrame"); category_row.pack(fill="x", pady=(0, 8))
+        ttk.Label(category_row, text=tr(self.lang, "Art der Rückmeldung", "Feedback type"), style="CardSub.TLabel").pack(side="left", padx=(0, 10))
+        categories = (tr(self.lang, "Fehlerbericht", "Bug report"), tr(self.lang, "Idee oder Verbesserung", "Idea or improvement"), tr(self.lang, "Sonstiges", "Other"))
+        self.feedback_category_var = tk.StringVar(value=categories[0])
+        ttk.Combobox(category_row, textvariable=self.feedback_category_var, values=categories, state="readonly", width=28).pack(side="left")
+        ttk.Label(feedback, text=tr(self.lang, "Beschreibung", "Description"), style="CardSub.TLabel").pack(anchor="w", pady=(0, 4))
+        editor = ttk.Frame(feedback, style="Card.TFrame"); editor.pack(fill="both", expand=True)
+        self.feedback_text = tk.Text(editor, height=8, wrap="word", font=("Segoe UI", 10), background=self.card_bg, foreground=self.text_fg, insertbackground=self.text_fg, selectbackground=self.accent, relief="solid", bd=1, padx=8, pady=7)
+        editor_scroll = ttk.Scrollbar(editor, orient="vertical", command=self.feedback_text.yview)
+        self.feedback_text.configure(yscrollcommand=editor_scroll.set)
+        self.feedback_text.pack(side="left", fill="both", expand=True); editor_scroll.pack(side="right", fill="y")
+        self.round_button(feedback, text=tr(self.lang, "E-Mail-Entwurf öffnen", "Open email draft"), command=self.open_feedback_email, style="Accent.TButton").pack(anchor="w", pady=(10, 4))
+        self.feedback_status = ttk.Label(feedback, text="", style="CardSub.TLabel", wraplength=820)
+        self.feedback_status.pack(anchor="w", pady=(2, 0)); self.responsive_wrap(feedback, self.feedback_status)
+
+    def open_manus_invitation(self):
+        try:
+            if not webbrowser.open(MANUS_INVITATION_URL):
+                raise RuntimeError(tr(self.lang, "Der Browser konnte den Link nicht öffnen.", "The browser could not open the link."))
+            self.manus_link_status.configure(text=tr(self.lang, "Einladungslink geöffnet. Verfügbarkeit und Bedingungen für Credits legt Manus fest.", "Invitation opened. Manus determines credit availability and terms."))
+        except Exception as exc:
+            self.manus_link_status.configure(text=tr(self.lang, f"Link konnte nicht geöffnet werden: {exc}", f"Could not open link: {exc}"))
+
+    def copy_manus_invitation(self):
+        try:
+            self.clipboard_clear(); self.clipboard_append(MANUS_INVITATION_URL)
+            self.manus_link_status.configure(text=tr(self.lang, "Einladungslink in die Zwischenablage kopiert.", "Invitation link copied to the clipboard."))
+        except tk.TclError as exc:
+            self.manus_link_status.configure(text=tr(self.lang, f"Link konnte nicht kopiert werden: {exc}", f"Could not copy link: {exc}"))
+
+    def open_feedback_email(self):
+        description = self.feedback_text.get("1.0", "end-1c").strip()
+        if not description:
+            messagebox.showwarning(APP, tr(self.lang, "Bitte beschreibe kurz dein Feedback.", "Please enter a short description."))
+            return
+        if len(description) > 2000:
+            messagebox.showwarning(APP, tr(self.lang, "Feedback darf höchstens 2.000 Zeichen lang sein.", "Feedback must be 2,000 characters or fewer."))
+            return
+        category = self.feedback_category_var.get().strip()
+        subject = f"[LifeTools {VERSION}] {category}"
+        body = tr(self.lang, "Art der Rückmeldung: ", "Feedback type: ") + category + "\n"
+        body += tr(self.lang, "LifeTools-Version: ", "LifeTools version: ") + VERSION + "\n\n"
+        body += tr(self.lang, "Beschreibung:", "Description:") + "\n" + description
+        mailto = f"mailto:{FEEDBACK_EMAIL}?{urllib.parse.urlencode({'subject': subject, 'body': body})}"
+        try:
+            if sys.platform == "win32":
+                os.startfile(mailto)
+            elif not webbrowser.open(mailto):
+                raise RuntimeError(tr(self.lang, "Kein E-Mail-Programm zum Öffnen des Entwurfs verfügbar.", "No email application is available to open the draft."))
+            self.feedback_status.configure(text=tr(self.lang, "E-Mail-Entwurf geöffnet. Prüfe ihn und sende selbst, wenn alles passt.", "Email draft opened. Review it and send it yourself when ready."))
+        except Exception as exc:
+            self.feedback_status.configure(text=tr(self.lang, f"E-Mail-Entwurf konnte nicht geöffnet werden: {exc}", f"Could not open the email draft: {exc}"))
 
     def build_settings(self):
         page = ttk.Frame(self.settings_tab, padding=20); page.pack(fill="both", expand=True)

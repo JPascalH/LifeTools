@@ -9,6 +9,8 @@ The interface uses a modern Windows-inspired theme with a left navigation, scrol
 - Break and water reminders with native Windows notifications
 - Optional system-tray background mode: closing the window keeps reminders running until LifeTools is exited from the tray menu or Windows signs out
 - Optional first-name greeting on the home page (morning, afternoon, evening, or night)
+- Feedback page with a Manus invitation link and categories for bug reports, ideas, and other feedback
+- Feedback opens a user-reviewed email draft to `jaidenpascal@outlook.com`; LifeTools never sends it automatically. Manus controls invitation eligibility and credit terms.
 - Local expense tracker (SQLite)
 - Password-derived encryption for the emergency vault (Fernet/AES; PBKDF2-HMAC-SHA256, 600,000 iterations)
 - File and folder-name search
