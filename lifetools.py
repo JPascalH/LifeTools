@@ -8,7 +8,7 @@ from tkinter import font as tkfont
 from tkinter import ttk, filedialog, messagebox, simpledialog
 
 APP = "LifeTools"
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 REPO = "JPascalH/LifeTools"
 
 try:
@@ -49,7 +49,7 @@ class RoundedButton(tk.Canvas):
         self.accent = accent
         self._state = state
         self._hover = False
-        self.button_font = tkfont.Font(master=parent, family="Segoe UI", size=10, weight="bold" if accent else "normal")
+        self.button_font = tkfont.Font(root=parent, family="Segoe UI", size=10, weight="bold" if accent else "normal")
         self.button_width = max(94, self.button_font.measure(text) + 36)
         self.button_height = 42
         try:

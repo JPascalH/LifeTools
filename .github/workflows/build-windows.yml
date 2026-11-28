@@ -24,11 +24,9 @@ jobs:
         with:
           generate_release_notes: true
           files: |
-            dist/LifeTools.exe
             dist/LifeTools-Setup.exe
       - uses: actions/upload-artifact@v4
         with:
           name: LifeTools-Windows
           path: |
-            dist/LifeTools.exe
             dist/LifeTools-Setup.exe
