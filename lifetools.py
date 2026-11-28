@@ -1,14 +1,15 @@
 """LifeTools: kleine Offline-Alltagshelfer für Windows."""
 from __future__ import annotations
-import ctypes, os, sys, json, sqlite3, hashlib, shutil, threading, time, webbrowser, urllib.request, urllib.parse, subprocess, tempfile, re
+import ctypes, os, sys, json, sqlite3, hashlib, shutil, threading, time, webbrowser, urllib.request, urllib.parse, subprocess, tempfile, re, uuid
 from pathlib import Path
 from datetime import datetime
+import calendar
 import tkinter as tk
 from tkinter import font as tkfont
 from tkinter import ttk, filedialog, messagebox, simpledialog
 
 APP = "LifeTools"
-VERSION = "0.4.1"
+VERSION = "0.5.0"
 APP_USER_MODEL_ID = "JPascalH.LifeTools"
 REPO = "JPascalH/LifeTools"
 MANUS_INVITATION_URL = "https://manus.im/invitation/8ZKZBGF8HRBT?utm_source=invitation&utm_medium=social&utm_campaign=copy_link"
@@ -21,6 +22,11 @@ try:
     import base64
 except Exception:
     Fernet = None
+
+try:
+    from send2trash import send2trash
+except Exception:
+    send2trash = None
 
 
 def data_dir() -> Path:
@@ -136,6 +142,9 @@ class LifeTools(tk.Tk):
         self.toast_api = None
         self.toaster = None
         self._is_exiting = False
+        self._is_fullscreen = False
+        self._fullscreen_animating = False
+        self._fullscreen_normal_geometry = None
         self.config_path = self.base / "settings.json"
         self.settings = self.load_settings()
         self.lang = self.settings.get("language", "Deutsch")
@@ -187,10 +196,10 @@ class LifeTools(tk.Tk):
         if sys.platform != "win32":
             return
         try:
-            from windows_toasts import InteractableWindowsToaster, Toast, ToastDuration
+            from windows_toasts import InteractableWindowsToaster, Toast, ToastDuration, ToastButton, ToastInputTextBox
             from windows_toasts.register_hkey_aumid import register_hkey
             register_hkey(APP_USER_MODEL_ID, APP, iconPath=self.icon_ico_path)
-            self.toast_api = (Toast, ToastDuration)
+            self.toast_api = (Toast, ToastDuration, ToastButton, ToastInputTextBox)
             self.toaster = InteractableWindowsToaster(APP, notifierAUMID=APP_USER_MODEL_ID)
         except Exception as exc:
             self.toast_api = None
@@ -254,6 +263,8 @@ class LifeTools(tk.Tk):
             pass
 
     def on_window_close(self):
+        if getattr(self, "vault_unlocked", False) and not self.lock_vault(prompt=True):
+            return
         if self.settings.get("background_in_tray", True) and sys.platform == "win32":
             if self.tray_icon is None:
                 self.start_tray_icon()
@@ -269,6 +280,11 @@ class LifeTools(tk.Tk):
     def quit_app(self):
         if self._is_exiting:
             return
+        if getattr(self, "vault_unlocked", False):
+            if not self.winfo_viewable():
+                self.restore_window()
+            if not self.lock_vault(prompt=True):
+                return
         self._is_exiting = True
         self.stop_flashing()
         self.stop_tray_icon()
@@ -321,49 +337,96 @@ class LifeTools(tk.Tk):
         except (tk.TclError, Exception):
             self.tray_flash_remaining = 0
 
-    def notify_reminder(self, title, message):
-        shown = False
+    def notify_reminder(self, kind, title, message):
+        shown=False
         if self.toaster is not None and self.toast_api is not None:
             try:
-                Toast, ToastDuration = self.toast_api
-                self.toaster.show_toast(Toast(text_fields=[title, message], duration=ToastDuration.Long))
-                shown = True
-            except Exception:
-                self.toaster = None
-        if not shown and self.tray_icon is not None:
-            try:
-                self.tray_icon.notify(message, title)
-                shown = True
-            except Exception:
-                pass
+                Toast,ToastDuration,ToastButton,ToastInputTextBox=self.toast_api
+                toast=Toast(text_fields=[title,message],duration=ToastDuration.Long)
+                if kind=="water":toast.AddInput(ToastInputTextBox("amount_ml",tr(self.lang,"Menge in Millilitern","Amount in milliliters"),"250"))
+                toast.AddAction(ToastButton(tr(self.lang,"Bestätigen","Confirm"),"action=ack"))
+                toast.AddAction(ToastButton(tr(self.lang,"Später erinnern","Remind me later"),"action=snooze"))
+                toast.on_activated=lambda event,reminder_kind=kind:self.handle_reminder_activation(reminder_kind,event)
+                self.toaster.show_toast(toast);shown=True
+            except Exception as exc:
+                self.toaster=None;self.notification_error=str(exc)
         if not shown:
-            self.show_in_app_toast(title, message)
+            if self.tray_icon is not None:
+                try:self.tray_icon.notify(message,title)
+                except Exception:pass
+            self.open_reminder_confirmation(kind,title,message)
         self.flash_app_icon()
 
-    def show_in_app_toast(self, title, message):
-        try:
-            popup = tk.Toplevel(self)
-            popup.overrideredirect(True)
-            popup.attributes("-topmost", True)
-            popup.configure(bg=self.card_bg)
-            frame = tk.Frame(popup, bg=self.card_bg, padx=16, pady=12, highlightbackground=self.accent, highlightthickness=2)
-            frame.pack(fill="both", expand=True)
+    def handle_reminder_activation(self,kind,event_args):
+        arguments=getattr(event_args,"arguments","") or ""
+        try:action=dict(urllib.parse.parse_qsl(str(arguments))).get("action","")
+        except Exception:action=""
+        inputs=getattr(event_args,"inputs",{}) or {}
+        if action=="ack":self.post_to_ui(self.acknowledge_reminder,kind,inputs.get("amount_ml"))
+        elif action=="snooze":self.post_to_ui(self.snooze_reminder,kind)
+        else:self.post_to_ui(self.open_reminder_confirmation,kind)
+
+    def open_reminder_confirmation(self,kind,title=None,message=None):
+        if kind not in ("break","water") or not self.settings.get(f"{kind}_pending_at"):return
+        popups=getattr(self,"_reminder_popups",None)
+        if popups is None:self._reminder_popups=popups={}
+        existing=popups.get(kind)
+        if existing is not None:
             try:
-                self.toast_icon_photo = tk.PhotoImage(file=str(self.icon_png_path)).subsample(16, 16)
-                ttk.Label(frame, image=self.toast_icon_photo).pack(side="left", padx=(0, 12), anchor="n")
-            except tk.TclError:
-                pass
-            text_frame = ttk.Frame(frame, style="Card.TFrame")
-            text_frame.pack(side="left", fill="both", expand=True)
-            ttk.Label(text_frame, text=title, style="CardTitle.TLabel").pack(anchor="w")
-            ttk.Label(text_frame, text=message, style="CardSub.TLabel", wraplength=270, justify="left").pack(anchor="w", pady=(5, 0))
-            self.update_idletasks()
-            x = max(12, self.winfo_screenwidth() - 370)
-            y = max(12, self.winfo_screenheight() - 150)
-            popup.geometry(f"340x100+{x}+{y}")
-            popup.after(6500, popup.destroy)
-        except tk.TclError:
-            pass
+                if existing.winfo_exists():existing.lift();existing.focus_force();return
+            except tk.TclError:pass
+        is_water=kind=="water"
+        if title is None:title=tr(self.lang,"Trink-Erinnerung","Water reminder") if is_water else tr(self.lang,"Zeit für eine Pause","Break time")
+        if message is None:message=tr(self.lang,"Zeit für ein Glas Wasser.","Time for a glass of water.") if is_water else tr(self.lang,"Mach eine kurze Pause und bewege dich etwas.","Take a short break and move around.")
+        popup=tk.Toplevel(self);popup.title(title);popup.resizable(False,False);popup.attributes("-topmost",True);popup.configure(bg=self.card_bg)
+        frame=ttk.Frame(popup,padding=18,style="Card.TFrame");frame.pack(fill="both",expand=True)
+        ttk.Label(frame,text=title,style="CardTitle.TLabel").pack(anchor="w")
+        ttk.Label(frame,text=message,style="CardSub.TLabel",wraplength=370,justify="left").pack(anchor="w",pady=(7,10))
+        amount_var=None
+        if is_water:
+            ttk.Label(frame,text=tr(self.lang,"Getrunkene Menge (ml)","Amount consumed (ml)"),style="CardSub.TLabel").pack(anchor="w")
+            amount_var=tk.StringVar(value="250");amount_entry=ttk.Entry(frame,textvariable=amount_var,width=14);amount_entry.pack(anchor="w",pady=(3,8));amount_entry.focus_set()
+        actions=ttk.Frame(frame,style="Card.TFrame");actions.pack(anchor="e",fill="x",pady=(4,0))
+        confirm=(lambda:self.acknowledge_reminder(kind,amount_var.get())) if is_water else (lambda:self.acknowledge_reminder(kind))
+        self.round_button(actions,text=tr(self.lang,"Bestätigen","Confirm"),command=confirm,style="Accent.TButton").pack(side="left",padx=(0,7))
+        self.round_button(actions,text=tr(self.lang,"Später erinnern","Remind me later"),command=lambda:self.snooze_reminder(kind)).pack(side="left")
+        popup.protocol("WM_DELETE_WINDOW",lambda:self.close_reminder_popup(kind));popup.bind("<Return>",lambda _event:confirm())
+        self.update_idletasks();x=max(12,self.winfo_screenwidth()-450);y=max(12,self.winfo_screenheight()-260);popup.geometry(f"420x220+{x}+{y}")
+        popups[kind]=popup;popup.lift();popup.focus_force()
+
+    def close_reminder_popup(self,kind):
+        popup=getattr(self,"_reminder_popups",{}).pop(kind,None)
+        if popup is not None:
+            try:
+                if popup.winfo_exists():popup.destroy()
+            except tk.TclError:pass
+
+    def snooze_reminder(self,kind):
+        if kind not in ("break","water") or not self.settings.get(f"{kind}_pending_at"):return
+        self.settings[f"{kind}_pending_at"]=time.time();self.settings[f"{kind}_followup_sent"]=False;self.save_settings();self.close_reminder_popup(kind)
+        if hasattr(self,"reminder_status"):self.reminder_status.configure(text=tr(self.lang,"Erinnerung für 10 Minuten zurückgestellt.","Reminder snoozed for 10 minutes."))
+
+    def acknowledge_reminder(self,kind,amount_ml=None):
+        if kind not in ("break","water") or not self.settings.get(f"{kind}_pending_at"):return False
+        if kind=="water":
+            if amount_ml is None:
+                self.open_reminder_confirmation(kind);return False
+            try:amount=int(str(amount_ml).strip())
+            except (TypeError,ValueError):amount=0
+            if not 1<=amount<=10000:
+                messagebox.showwarning(APP,tr(self.lang,"Bitte eine Trinkmenge zwischen 1 und 10000 ml eingeben.","Enter an amount between 1 and 10000 ml."));self.open_reminder_confirmation(kind);return False
+            self.db.execute("INSERT INTO water_intake(recorded_at,amount_ml) VALUES(?,?)",(datetime.now().isoformat(timespec="seconds"),amount));self.db.commit();self.refresh_water_intake()
+        self.settings.pop(f"{kind}_pending_at",None);self.settings.pop(f"{kind}_followup_sent",None);self.settings[f"{kind}_last"]=time.time();self.save_settings();self.close_reminder_popup(kind)
+        if hasattr(self,"reminder_status"):
+            status=tr(self.lang,"Trinkmenge bestätigt: ","Water intake recorded: ")+f"{amount} ml" if kind=="water" else tr(self.lang,"Pause bestätigt.","Break acknowledged.")
+            self.reminder_status.configure(text=status)
+        return True
+
+    def refresh_water_intake(self):
+        if not hasattr(self,"water_intake_label") or not hasattr(self,"db"):return
+        today=datetime.now().strftime("%Y-%m-%d")
+        total=self.db.execute("SELECT COALESCE(SUM(amount_ml),0) FROM water_intake WHERE substr(recorded_at,1,10)=?",(today,)).fetchone()[0]
+        self.water_intake_label.configure(text=tr(self.lang,"Heute erfasst: ","Recorded today: ")+f"{total} ml")
 
     def configure_style(self):
         style = ttk.Style(self)
@@ -455,6 +518,8 @@ class LifeTools(tk.Tk):
         ttk.Label(brand_text, text=tr(self.lang, "Dein Alltag. Einfacher.", "Everyday life, made easier."), style="Sub.TLabel").pack(anchor="w")
         self.status = ttk.Label(header, text=tr(self.lang, "● Offline nutzbar · Updates optional", "● Works offline · updates optional"), style="Status.TLabel", wraplength=260, justify="right")
         self.status.pack(side="right", anchor="e", padx=(12, 0))
+        self.fullscreen_button = ttk.Button(header, text=tr(self.lang, "Vollbild", "Full screen"), command=self.toggle_fullscreen)
+        self.fullscreen_button.pack(side="right", anchor="e", padx=(0, 10))
 
         main = ttk.Frame(shell)
         main.pack(fill="both", expand=True, padx=18, pady=(0, 18))
@@ -499,6 +564,7 @@ class LifeTools(tk.Tk):
         self.bind_all("<MouseWheel>", self.scroll_active_page, add="+")
         self.bind_all("<Button-4>", self.scroll_active_page, add="+")
         self.bind_all("<Button-5>", self.scroll_active_page, add="+")
+        self.bind_all("<F11>", self.toggle_fullscreen, add="+")
 
     def create_scrollable_content(self, parent):
         viewport = ttk.Frame(parent)
@@ -538,6 +604,67 @@ class LifeTools(tk.Tk):
         self.page_frames[page].tkraise()
         for key, button in self.nav_buttons.items():
             button.configure(style="NavActive.TButton" if key == page else "Nav.TButton")
+
+    def toggle_fullscreen(self, _event=None):
+        if self._fullscreen_animating:
+            return "break"
+        target_fullscreen = not self._is_fullscreen
+        self.update_idletasks()
+        screen_w, screen_h = self.winfo_screenwidth(), self.winfo_screenheight()
+        if target_fullscreen:
+            self._fullscreen_normal_geometry = self.geometry()
+            start = (self.winfo_x(), self.winfo_y(), max(1, self.winfo_width()), max(1, self.winfo_height()))
+            finish = (0, 0, screen_w, screen_h)
+        else:
+            saved = self._fullscreen_normal_geometry or "1100x700+40+40"
+            match = re.match(r"^(\d+)x(\d+)([+-]\d+)([+-]\d+)", saved)
+            if match:
+                restore_w, restore_h, restore_x, restore_y = int(match.group(1)), int(match.group(2)), int(match.group(3)), int(match.group(4))
+            else:
+                restore_w, restore_h, restore_x, restore_y = 1100, 700, 40, 40
+            try:
+                self.attributes("-fullscreen", False)
+                self.attributes("-alpha", 0.82)
+            except tk.TclError:
+                pass
+            self.geometry(f"{screen_w}x{screen_h}+0+0")
+            self.update_idletasks()
+            start = (0, 0, screen_w, screen_h)
+            finish = (restore_x, restore_y, restore_w, restore_h)
+
+        self._fullscreen_animating = True
+        frames = 14
+
+        def animate(frame):
+            progress = frame / frames
+            eased = progress * progress * (3 - 2 * progress)
+            x = round(start[0] + (finish[0] - start[0]) * eased)
+            y = round(start[1] + (finish[1] - start[1]) * eased)
+            width = max(1, round(start[2] + (finish[2] - start[2]) * eased))
+            height = max(1, round(start[3] + (finish[3] - start[3]) * eased))
+            try:
+                self.geometry(f"{width}x{height}{x:+d}{y:+d}")
+                alpha = 0.86 + 0.14 * abs(2 * progress - 1)
+                self.attributes("-alpha", alpha)
+            except tk.TclError:
+                pass
+            if frame < frames:
+                self.after(16, animate, frame + 1)
+                return
+            try:
+                self.attributes("-alpha", 1.0)
+                self.attributes("-fullscreen", target_fullscreen)
+                if not target_fullscreen:
+                    self.geometry(self._fullscreen_normal_geometry or "1100x700+40+40")
+            except tk.TclError:
+                pass
+            self._is_fullscreen = target_fullscreen
+            self._fullscreen_animating = False
+            if hasattr(self, "fullscreen_button"):
+                self.fullscreen_button.configure(text=tr(self.lang, "Fenster", "Windowed") if target_fullscreen else tr(self.lang, "Vollbild", "Full screen"))
+
+        animate(0)
+        return "break"
 
     def save_background_setting(self):
         enabled = bool(self.background_mode_var.get())
@@ -628,24 +755,23 @@ class LifeTools(tk.Tk):
         self.refresh_greeting()
 
     def build_reminders(self):
-        f = ttk.Frame(self.rem_tab, padding=20); f.pack(fill="both", expand=True)
-        ttk.Label(f, text=tr(self.lang, "Pausen- und Trink-Erinnerung", "Break and water reminders"), style="Title.TLabel").pack(anchor="w", pady=(0, 12))
-        reminder_intro = ttk.Label(f, text=tr(self.lang, "Lege fest, wie oft LifeTools dich erinnern soll.", "Choose how often LifeTools should remind you."), style="Sub.TLabel", wraplength=760)
-        reminder_intro.pack(anchor="w", pady=(0, 12)); self.responsive_wrap(f, reminder_intro, margin=40)
-        panel = self.rounded_panel(f, padding=18, pady=(0, 10))
-        self.break_on = tk.BooleanVar(value=self.settings.get("break_on", False))
-        self.water_on = tk.BooleanVar(value=self.settings.get("water_on", False))
-        self.break_min = tk.StringVar(value=str(self.settings.get("break_minutes", 60)))
-        self.water_min = tk.StringVar(value=str(self.settings.get("water_minutes", 45)))
-        ttk.Checkbutton(panel, text=tr(self.lang, "Pausenerinnerung aktivieren", "Enable break reminders"), variable=self.break_on).grid(row=0, column=0, sticky="w", pady=(2, 4))
-        ttk.Label(panel, text=tr(self.lang, "Intervall (Minuten)", "Interval (minutes)"), style="CardSub.TLabel").grid(row=1, column=0, sticky="w")
-        ttk.Entry(panel, textvariable=self.break_min, width=12).grid(row=2, column=0, sticky="w", pady=(4, 14))
-        ttk.Checkbutton(panel, text=tr(self.lang, "Trink-Erinnerung aktivieren", "Enable water reminders"), variable=self.water_on).grid(row=3, column=0, sticky="w", pady=(2, 4))
-        ttk.Label(panel, text=tr(self.lang, "Intervall (Minuten)", "Interval (minutes)"), style="CardSub.TLabel").grid(row=4, column=0, sticky="w")
-        ttk.Entry(panel, textvariable=self.water_min, width=12).grid(row=5, column=0, sticky="w", pady=(4, 0))
-        self.round_button(f, text=tr(self.lang, "Erinnerungen speichern", "Save reminders"), command=self.save_reminders, style="Accent.TButton").pack(anchor="w", pady=(4, 4))
-        self.reminder_status = ttk.Label(f, text=tr(self.lang, "Windows-Benachrichtigungen erscheinen unten rechts.", "Windows notifications appear at the bottom right."), style="Sub.TLabel", wraplength=760)
-        self.reminder_status.pack(anchor="w", pady=(8, 0)); self.responsive_wrap(f, self.reminder_status, margin=40)
+        f=ttk.Frame(self.rem_tab,padding=20);f.pack(fill="both",expand=True)
+        ttk.Label(f,text=tr(self.lang,"Pausen- und Trink-Erinnerung","Break and water reminders"),style="Title.TLabel").pack(anchor="w",pady=(0,12))
+        reminder_intro=ttk.Label(f,text=tr(self.lang,"Lege fest, wie oft LifeTools dich erinnern soll. Bestätige eine Erinnerung direkt in der Windows-Meldung oder in LifeTools.","Choose how often LifeTools should remind you. Confirm a reminder in the Windows notification or in LifeTools."),style="Sub.TLabel",wraplength=760)
+        reminder_intro.pack(anchor="w",pady=(0,12));self.responsive_wrap(f,reminder_intro,margin=40)
+        panel=self.rounded_panel(f,padding=18,pady=(0,10))
+        self.break_on=tk.BooleanVar(value=self.settings.get("break_on",False));self.water_on=tk.BooleanVar(value=self.settings.get("water_on",False))
+        self.break_min=tk.StringVar(value=str(self.settings.get("break_minutes",60)));self.water_min=tk.StringVar(value=str(self.settings.get("water_minutes",45)))
+        ttk.Checkbutton(panel,text=tr(self.lang,"Pausenerinnerung aktivieren","Enable break reminders"),variable=self.break_on).grid(row=0,column=0,sticky="w",pady=(2,4))
+        ttk.Label(panel,text=tr(self.lang,"Intervall (Minuten)","Interval (minutes)"),style="CardSub.TLabel").grid(row=1,column=0,sticky="w")
+        ttk.Entry(panel,textvariable=self.break_min,width=12).grid(row=2,column=0,sticky="w",pady=(4,14))
+        ttk.Checkbutton(panel,text=tr(self.lang,"Trink-Erinnerung aktivieren","Enable water reminders"),variable=self.water_on).grid(row=3,column=0,sticky="w",pady=(2,4))
+        ttk.Label(panel,text=tr(self.lang,"Intervall (Minuten)","Interval (minutes)"),style="CardSub.TLabel").grid(row=4,column=0,sticky="w")
+        ttk.Entry(panel,textvariable=self.water_min,width=12).grid(row=5,column=0,sticky="w",pady=(4,0))
+        self.water_intake_label=ttk.Label(f,text="",style="Sub.TLabel");self.water_intake_label.pack(anchor="w",pady=(2,4));self.refresh_water_intake()
+        self.round_button(f,text=tr(self.lang,"Erinnerungen speichern","Save reminders"),command=self.save_reminders,style="Accent.TButton").pack(anchor="w",pady=(4,4))
+        self.reminder_status=ttk.Label(f,text=tr(self.lang,"Ohne Bestätigung folgt nach 10 Minuten eine weitere Meldung. Der Ton richtet sich nach den Windows-Benachrichtigungs- und Lautstärkeeinstellungen.","If you do not confirm, one follow-up appears after 10 minutes. Sound follows Windows notification and volume settings."),style="Sub.TLabel",wraplength=760)
+        self.reminder_status.pack(anchor="w",pady=(8,0));self.responsive_wrap(f,self.reminder_status,margin=40)
 
     def save_reminders(self):
         try:
@@ -656,37 +782,41 @@ class LifeTools(tk.Tk):
             self.reminder_status.configure(text=tr(self.lang, "Bitte Intervalle zwischen 1 und 1440 Minuten eingeben.", "Enter intervals from 1 to 1440 minutes."))
             return
         now = time.time()
-        self.settings.update({"break_on": self.break_on.get(), "water_on": self.water_on.get(), "break_minutes": b, "water_minutes": w, "break_last": now, "water_last": now})
+        self.settings.update({"break_on":self.break_on.get(),"water_on":self.water_on.get(),"break_minutes":b,"water_minutes":w,"break_last":now,"water_last":now})
+        for kind,enabled in (("break",self.break_on.get()),("water",self.water_on.get())):
+            if not enabled:
+                self.settings.pop(f"{kind}_pending_at",None);self.settings.pop(f"{kind}_followup_sent",None)
         self.save_settings()
-        self.reminder_status.configure(text=tr(self.lang, "Erinnerungen gespeichert. Benachrichtigungen erscheinen unten rechts.", "Reminders saved. Notifications appear at the bottom right."))
+        self.refresh_water_intake()
+        self.reminder_status.configure(text=tr(self.lang,"Erinnerungen gespeichert. Ohne Bestätigung folgt nach 10 Minuten eine weitere Meldung; Windows steuert den Benachrichtigungston.","Reminders saved. One follow-up appears after 10 minutes without confirmation; Windows controls notification sound."))
 
     def reminder_tick(self):
         if self._is_exiting:
             return
-        now = time.time(); changed = False; due = []
-        reminders = [
-            ("break_on", "break_minutes", "break_last", tr(self.lang, "Zeit für eine Pause", "Break time"), tr(self.lang, "Mach eine kurze Pause und bewege dich etwas.", "Take a short break and move around.")),
-            ("water_on", "water_minutes", "water_last", tr(self.lang, "Trink-Erinnerung", "Water reminder"), tr(self.lang, "Zeit für ein Glas Wasser.", "Time for a glass of water.")),
+        now=time.time();changed=False;notices=[]
+        reminders=[
+            ("break","break_on","break_minutes","break_last",tr(self.lang,"Zeit für eine Pause","Break time"),tr(self.lang,"Mach eine kurze Pause und bewege dich etwas.","Take a short break and move around."),tr(self.lang,"Keine Bestätigung erhalten. Tippe Bestätigen, wenn du deine Pause gemacht hast.","No confirmation received. Tap Confirm when you have taken your break.")),
+            ("water","water_on","water_minutes","water_last",tr(self.lang,"Trink-Erinnerung","Water reminder"),tr(self.lang,"Zeit für ein Glas Wasser.","Time for a glass of water."),tr(self.lang,"Keine Bestätigung erhalten. Tippe Bestätigen und trage die getrunkene Menge in ml ein.","No confirmation received. Tap Confirm and enter the amount consumed in ml.")),
         ]
-        for enabled_key, mins_key, last_key, title, message in reminders:
-            if not self.settings.get(enabled_key, False):
+        for kind,enabled_key,mins_key,last_key,title,message,followup_message in reminders:
+            pending_key=f"{kind}_pending_at";followup_key=f"{kind}_followup_sent"
+            if not self.settings.get(enabled_key,False):
+                if pending_key in self.settings or followup_key in self.settings:
+                    self.settings.pop(pending_key,None);self.settings.pop(followup_key,None);changed=True
                 continue
-            try:
-                interval = min(1440, max(1, int(self.settings.get(mins_key, 60))))
-                last = float(self.settings.get(last_key, now))
-            except (TypeError, ValueError):
-                interval, last = 60, now
-                self.settings[mins_key] = interval
-                self.settings[last_key] = now
-                changed = True
-            if now - last >= interval * 60:
-                self.settings[last_key] = now
-                due.append(f"{title}: {message}")
-                changed = True
-        if changed:
-            self.save_settings()
-        if due:
-            self.notify_reminder(tr(self.lang, "LifeTools-Erinnerung", "LifeTools reminder"), "\n".join(due))
+            try:interval=min(1440,max(1,int(self.settings.get(mins_key,60))));last=float(self.settings.get(last_key,now))
+            except (TypeError,ValueError):
+                interval,last=60,now;self.settings[mins_key]=interval;self.settings[last_key]=now;changed=True
+            try:pending=float(self.settings.get(pending_key,0) or 0)
+            except (TypeError,ValueError):pending=0;self.settings.pop(pending_key,None);changed=True
+            if pending:
+                if now-pending>=600 and not self.settings.get(followup_key,False):
+                    self.settings[followup_key]=True;notices.append((kind,title,followup_message));changed=True
+                continue
+            if now-last>=interval*60:
+                self.settings[pending_key]=now;self.settings[followup_key]=False;notices.append((kind,title,message));changed=True
+        if changed:self.save_settings()
+        for kind,title,message in notices:self.notify_reminder(kind,title,message)
         try:
             if not self._is_exiting:
                 self.after(60000, self.reminder_tick)
@@ -695,54 +825,93 @@ class LifeTools(tk.Tk):
 
     def init_db(self):
         self.db=sqlite3.connect(self.base/"expenses.sqlite3")
-        self.db.execute("CREATE TABLE IF NOT EXISTS expenses(id INTEGER PRIMARY KEY, date TEXT NOT NULL, amount REAL NOT NULL, category TEXT, note TEXT)"); self.db.commit(); self.refresh_expenses()
+        self.db.execute("CREATE TABLE IF NOT EXISTS expenses(id INTEGER PRIMARY KEY, date TEXT NOT NULL, amount REAL NOT NULL, category TEXT, note TEXT)")
+        columns={row[1] for row in self.db.execute("PRAGMA table_info(expenses)").fetchall()}
+        if "entry_type" not in columns:self.db.execute("ALTER TABLE expenses ADD COLUMN entry_type TEXT NOT NULL DEFAULT 'expense'")
+        self.db.execute("CREATE TABLE IF NOT EXISTS water_intake(id INTEGER PRIMARY KEY, recorded_at TEXT NOT NULL, amount_ml INTEGER NOT NULL CHECK(amount_ml>0))")
+        self.db.commit();self.refresh_expenses();self.refresh_water_intake()
 
     def build_expenses(self):
-        f = ttk.Frame(self.exp_tab, padding=18); f.pack(fill="both", expand=True)
-        ttk.Label(f, text=tr(self.lang, "Ausgaben-Tracker", "Expense tracker"), style="Title.TLabel").pack(anchor="w", pady=(0, 10))
-        form = ttk.Frame(f); form.pack(fill="x", pady=4)
-        form.grid_columnconfigure(0, weight=1, uniform="expense-fields"); form.grid_columnconfigure(1, weight=1, uniform="expense-fields")
-        self.amount = tk.StringVar(); self.category = tk.StringVar(value=tr(self.lang, "Lebensmittel", "Groceries")); self.note = tk.StringVar(); self.expdate = tk.StringVar(value=datetime.now().strftime("%Y-%m-%d"))
-        labels = [
-            (tr(self.lang, "Betrag (€)", "Amount (€)"), self.amount, 0, 0),
-            (tr(self.lang, "Datum (JJJJ-MM-TT)", "Date (YYYY-MM-DD)"), self.expdate, 0, 1),
-            (tr(self.lang, "Kategorie", "Category"), self.category, 1, 0),
-            (tr(self.lang, "Notiz", "Note"), self.note, 1, 1),
-        ]
-        for label, variable, row, column in labels:
-            box = ttk.Frame(form); box.grid(row=row, column=column, padx=4, pady=4, sticky="ew")
-            ttk.Label(box, text=label).pack(anchor="w")
-            ttk.Entry(box, textvariable=variable).pack(fill="x", pady=(3, 0))
-        self.round_button(form, text=tr(self.lang, "Hinzufügen", "Add"), command=self.add_expense, style="Accent.TButton").grid(row=2, column=1, padx=4, pady=(8, 4), sticky="e")
-        table = ttk.Frame(f); table.pack(fill="both", expand=True, pady=10)
-        table.grid_rowconfigure(0, weight=1); table.grid_columnconfigure(0, weight=1)
-        self.exp_tree = ttk.Treeview(table, columns=("date", "amount", "category", "note"), show="headings", height=12)
-        columns = [("date", tr(self.lang, "Datum", "Date"), 100), ("amount", tr(self.lang, "Betrag", "Amount"), 90), ("category", tr(self.lang, "Kategorie", "Category"), 130), ("note", tr(self.lang, "Notiz", "Note"), 230)]
-        for col, text, width in columns:
-            self.exp_tree.heading(col, text=text); self.exp_tree.column(col, width=width, minwidth=65, stretch=True)
-        vertical = ttk.Scrollbar(table, orient="vertical", command=self.exp_tree.yview)
-        horizontal = ttk.Scrollbar(table, orient="horizontal", command=self.exp_tree.xview)
-        self.exp_tree.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
-        self.exp_tree.grid(row=0, column=0, sticky="nsew"); vertical.grid(row=0, column=1, sticky="ns"); horizontal.grid(row=1, column=0, sticky="ew")
-        self.total_lbl = ttk.Label(f, text="", font=("Segoe UI", 11, "bold")); self.total_lbl.pack(anchor="e")
-        self.round_button(f, text=tr(self.lang, "Ausgewählten Eintrag löschen", "Delete selected entry"), command=self.delete_expense).pack(anchor="e", pady=6)
+        f=ttk.Frame(self.exp_tab,padding=18);f.pack(fill="both",expand=True)
+        ttk.Label(f,text=tr(self.lang,"Einnahmen & Ausgaben","Income & expenses"),style="Title.TLabel").pack(anchor="w",pady=(0,10))
+        form=ttk.Frame(f);form.pack(fill="x",pady=4)
+        form.grid_columnconfigure(0,weight=1,uniform="expense-fields");form.grid_columnconfigure(1,weight=1,uniform="expense-fields")
+        self.amount=tk.StringVar();self.category=tk.StringVar(value=tr(self.lang,"Lebensmittel","Groceries"));self.note=tk.StringVar();self.expdate=tk.StringVar(value=datetime.now().strftime("%Y-%m-%d"))
+        self.expense_type_var=tk.StringVar(value=tr(self.lang,"Ausgabe","Expense"))
+        labels=[(tr(self.lang,"Betrag (€)","Amount (€)"),self.amount,0,0),(tr(self.lang,"Datum (JJJJ-MM-TT)","Date (YYYY-MM-DD)"),self.expdate,0,1),(tr(self.lang,"Kategorie","Category"),self.category,1,0),(tr(self.lang,"Notiz","Note"),self.note,1,1)]
+        for label,variable,row,column in labels:
+            box=ttk.Frame(form);box.grid(row=row,column=column,padx=4,pady=4,sticky="ew");ttk.Label(box,text=label).pack(anchor="w");ttk.Entry(box,textvariable=variable).pack(fill="x",pady=(3,0))
+        kind_box=ttk.Frame(form);kind_box.grid(row=2,column=0,padx=4,pady=4,sticky="ew");ttk.Label(kind_box,text=tr(self.lang,"Art","Type")).pack(anchor="w")
+        self.expense_type_combo=ttk.Combobox(kind_box,textvariable=self.expense_type_var,values=(tr(self.lang,"Ausgabe","Expense"),tr(self.lang,"Einnahme","Income")),state="readonly");self.expense_type_combo.pack(fill="x",pady=(3,0))
+        self.round_button(form,text=tr(self.lang,"Hinzufügen","Add"),command=self.add_expense,style="Accent.TButton").grid(row=2,column=1,padx=4,pady=(8,4),sticky="e")
+        month_bar=ttk.Frame(f);month_bar.pack(fill="x",pady=(3,4))
+        ttk.Label(month_bar,text=tr(self.lang,"Monat ansehen","Review month")).pack(side="left",padx=(0,8))
+        self.expense_month_var=tk.StringVar(value=datetime.now().strftime("%Y-%m"))
+        self.expense_month_combo=ttk.Combobox(month_bar,textvariable=self.expense_month_var,state="readonly",width=12);self.expense_month_combo.pack(side="left")
+        self.expense_month_combo.bind("<<ComboboxSelected>>",lambda _event:self.refresh_expenses())
+        self.total_lbl=ttk.Label(f,text="",font=("Segoe UI",11,"bold"));self.total_lbl.pack(anchor="e",pady=(2,2))
+        self.expense_chart=tk.Canvas(f,height=150,bg=self.card_bg,highlightthickness=1,highlightbackground="#dedede")
+        self.expense_chart.pack(fill="x",pady=(3,8));self.expense_chart.bind("<Configure>",lambda _event:self.draw_expense_chart())
+        table=ttk.Frame(f);table.pack(fill="both",expand=True,pady=4);table.grid_rowconfigure(0,weight=1);table.grid_columnconfigure(0,weight=1)
+        self.exp_tree=ttk.Treeview(table,columns=("date","type","amount","category","note"),show="headings",height=8)
+        columns=[("date",tr(self.lang,"Datum","Date"),100),("type",tr(self.lang,"Art","Type"),100),("amount",tr(self.lang,"Betrag","Amount"),110),("category",tr(self.lang,"Kategorie","Category"),125),("note",tr(self.lang,"Notiz","Note"),220)]
+        for col,text,width in columns:self.exp_tree.heading(col,text=text);self.exp_tree.column(col,width=width,minwidth=65,stretch=True)
+        vertical=ttk.Scrollbar(table,orient="vertical",command=self.exp_tree.yview);horizontal=ttk.Scrollbar(table,orient="horizontal",command=self.exp_tree.xview)
+        self.exp_tree.configure(yscrollcommand=vertical.set,xscrollcommand=horizontal.set);self.exp_tree.grid(row=0,column=0,sticky="nsew");vertical.grid(row=0,column=1,sticky="ns");horizontal.grid(row=1,column=0,sticky="ew")
+        self.round_button(f,text=tr(self.lang,"Ausgewählten Eintrag löschen","Delete selected entry"),command=self.delete_expense).pack(anchor="e",pady=5)
 
     def add_expense(self):
         try:
-            amount=float(self.amount.get().replace(",",".")); datetime.strptime(self.expdate.get(),"%Y-%m-%d")
-            if amount<=0: raise ValueError
+            amount=float(self.amount.get().replace(",","."));datetime.strptime(self.expdate.get(),"%Y-%m-%d")
+            if amount<=0:raise ValueError
         except Exception:
             messagebox.showerror(APP,tr(self.lang,"Bitte Betrag > 0 und ein gültiges Datum angeben.","Enter an amount > 0 and a valid date."));return
-        self.db.execute("INSERT INTO expenses(date,amount,category,note) VALUES(?,?,?,?)",(self.expdate.get(),amount,self.category.get(),self.note.get()));self.db.commit();self.amount.set("");self.note.set("");self.refresh_expenses()
+        entry_type="income" if self.expense_type_var.get()==tr(self.lang,"Einnahme","Income") else "expense"
+        self.db.execute("INSERT INTO expenses(date,amount,category,note,entry_type) VALUES(?,?,?,?,?)",(self.expdate.get(),amount,self.category.get(),self.note.get(),entry_type));self.db.commit()
+        self.amount.set("");self.note.set("");self.expense_month_var.set(self.expdate.get()[:7]);self.refresh_expenses()
 
     def refresh_expenses(self):
         if not hasattr(self,"exp_tree"):return
         for item in self.exp_tree.get_children():self.exp_tree.delete(item)
-        rows=self.db.execute("SELECT id,date,amount,category,note FROM expenses ORDER BY date DESC,id DESC").fetchall()
-        for row in rows:self.exp_tree.insert("","end",iid=str(row[0]),values=(row[1],f"{row[2]:.2f} €",row[3],row[4]))
-        month=datetime.now().strftime("%Y-%m")
-        total=self.db.execute("SELECT COALESCE(SUM(amount),0) FROM expenses WHERE date LIKE ?",(month+"%",)).fetchone()[0]
-        self.total_lbl.config(text=tr(self.lang,"Summe diesen Monat: ","This month: ")+f"{total:.2f} €")
+        current=datetime.now().strftime("%Y-%m")
+        months=[row[0] for row in self.db.execute("SELECT DISTINCT substr(date,1,7) FROM expenses ORDER BY substr(date,1,7) DESC").fetchall()]
+        if current not in months:months.insert(0,current)
+        self.expense_month_combo.configure(values=months)
+        selected=self.expense_month_var.get()
+        if selected not in months:selected=months[0]
+        self.expense_month_var.set(selected)
+        rows=self.db.execute("SELECT id,date,amount,category,note,entry_type FROM expenses WHERE date LIKE ? ORDER BY date DESC,id DESC",(selected+"%",)).fetchall()
+        for row in rows:
+            income=row[5]=="income";kind=tr(self.lang,"Einnahme","Income") if income else tr(self.lang,"Ausgabe","Expense")
+            signed=("+" if income else "−")+f"{row[2]:.2f} €"
+            self.exp_tree.insert("","end",iid=str(row[0]),values=(row[1],kind,signed,row[3],row[4]))
+        totals=self.db.execute("SELECT COALESCE(SUM(CASE WHEN entry_type='income' THEN amount ELSE 0 END),0),COALESCE(SUM(CASE WHEN entry_type='income' THEN 0 ELSE amount END),0) FROM expenses WHERE date LIKE ?",(selected+"%",)).fetchone()
+        income,expenses=totals;balance=income-expenses;sign="+" if balance>=0 else "−"
+        self.total_lbl.config(text=tr(self.lang,"Einnahmen: ","Income: ")+f"+{income:.2f} €   "+tr(self.lang,"Ausgaben: ","Expenses: ")+f"−{expenses:.2f} €   "+tr(self.lang,"Saldo: ","Balance: ")+f"{sign}{abs(balance):.2f} €",foreground="#107c10" if balance>=0 else "#d83b01")
+        self.draw_expense_chart()
+
+    def draw_expense_chart(self):
+        if not hasattr(self,"expense_chart"):return
+        canvas=self.expense_chart;canvas.delete("all");width=max(320,canvas.winfo_width());height=max(130,canvas.winfo_height())
+        month=self.expense_month_var.get() if hasattr(self,"expense_month_var") else datetime.now().strftime("%Y-%m")
+        try:year,month_number=(int(part) for part in month.split("-"));days=calendar.monthrange(year,month_number)[1]
+        except Exception:year,month_number,days=datetime.now().year,datetime.now().month,31
+        changes=self.db.execute("SELECT substr(date,9,2),SUM(CASE WHEN entry_type='income' THEN amount ELSE -amount END) FROM expenses WHERE date LIKE ? GROUP BY date ORDER BY date",(month+"%",)).fetchall()
+        by_day={int(day):float(value or 0) for day,value in changes};cumulative=0.0;values=[]
+        for day in range(1,days+1):cumulative+=by_day.get(day,0.0);values.append(cumulative)
+        left,right,top,bottom=42,width-14,12,height-28
+        max_abs=max([abs(value) for value in values]+[1.0]);zero_y=top+(bottom-top)/2
+        canvas.create_line(left,top,left,bottom,fill="#888888");canvas.create_line(left,zero_y,right,zero_y,fill="#888888",dash=(3,3));canvas.create_line(left,bottom,right,bottom,fill="#888888")
+        canvas.create_text(6,top,anchor="nw",text=f"+{max_abs:.0f} €",fill=self.muted_fg,font=("Segoe UI",8));canvas.create_text(6,bottom,anchor="sw",text=f"−{max_abs:.0f} €",fill=self.muted_fg,font=("Segoe UI",8))
+        canvas.create_text(left,bottom+4,anchor="nw",text="1",fill=self.muted_fg,font=("Segoe UI",8));canvas.create_text(right,bottom+4,anchor="ne",text=str(days),fill=self.muted_fg,font=("Segoe UI",8))
+        if not any(by_day.values()):
+            canvas.create_text((left+right)/2,(top+bottom)/2,anchor="center",text=tr(self.lang,"Noch keine Einträge in diesem Monat","No entries for this month yet"),fill=self.muted_fg,font=("Segoe UI",10));return
+        span=max(1,days-1);coords=[]
+        for index,value in enumerate(values):
+            x=left+(right-left)*index/span;y=zero_y-(value/max_abs)*(bottom-top)/2;coords.extend((x,y))
+        color="#107c10" if values[-1]>=0 else "#d83b01"
+        if len(coords)>=4:canvas.create_line(*coords,fill=color,width=3,smooth=True)
+        else:canvas.create_oval(coords[0]-3,coords[1]-3,coords[0]+3,coords[1]+3,fill=color,outline=color)
 
     def delete_expense(self):
         sel=self.exp_tree.selection()
@@ -753,15 +922,54 @@ class LifeTools(tk.Tk):
     def build_vault(self):
         f=ttk.Frame(self.safe_tab,padding=18);f.pack(fill="both",expand=True)
         ttk.Label(f,text=tr(self.lang,"Passwortgeschützter Notfallordner","Password-protected emergency vault"),style="Title.TLabel").pack(anchor="w",pady=(0,10))
-        vault_intro=ttk.Label(f,text=tr(self.lang,"Die Angaben werden lokal verschlüsselt. Das Passwort kann nicht zurückgesetzt werden; ohne Passwort sind die Daten nicht wiederherstellbar.","Information is encrypted locally. The password cannot be reset; without it, the data cannot be recovered."),style="Sub.TLabel",wraplength=780)
-        vault_intro.pack(anchor="w",pady=(0,12));self.responsive_wrap(f,vault_intro,margin=40)
-        self.round_button(f,text=tr(self.lang,"Notfallordner öffnen / entsperren","Open / unlock vault"),command=self.open_vault,style="Accent.TButton").pack(anchor="w",pady=4)
-        editor = ttk.Frame(f); editor.pack(fill="both", expand=True, pady=12)
-        self.vault_text=tk.Text(editor,height=15,wrap="word",font=("Segoe UI",10),state="disabled",relief="solid",bd=1,undo=True)
-        vault_scroll = ttk.Scrollbar(editor, orient="vertical", command=self.vault_text.yview)
-        self.vault_text.configure(yscrollcommand=vault_scroll.set)
-        self.vault_text.pack(side="left",fill="both",expand=True); vault_scroll.pack(side="right",fill="y")
-        self.round_button(f,text=tr(self.lang,"Verschlüsselt speichern","Save encrypted"),command=self.save_vault).pack(anchor="e")
+        intro=ttk.Label(f,text=tr(self.lang,"Websites und Apps mit Benutzername/E-Mail, Passwort und Notizen werden lokal verschlüsselt gespeichert. Das Master-Passwort kann nicht zurückgesetzt werden.","Websites and apps, usernames/emails, passwords, and notes are encrypted locally. The master password cannot be reset."),style="Sub.TLabel",wraplength=780)
+        intro.pack(anchor="w",pady=(0,12));self.responsive_wrap(f,intro,margin=40)
+        controls=ttk.Frame(f);controls.pack(anchor="w",fill="x",pady=(0,6))
+        self.vault_open_button=self.round_button(controls,text=tr(self.lang,"Tresor öffnen / entsperren","Open / unlock vault"),command=self.open_vault,style="Accent.TButton");self.vault_open_button.pack(side="left",padx=(0,8))
+        self.vault_lock_button=self.round_button(controls,text=tr(self.lang,"Sperren","Lock"),command=lambda:self.lock_vault(prompt=True),state="disabled");self.vault_lock_button.pack(side="left")
+        self.vault_status=ttk.Label(f,text=tr(self.lang,"Tresor ist gesperrt.","Vault is locked."),style="Sub.TLabel");self.vault_status.pack(anchor="w",pady=(0,6))
+        self.vault_unlocked=False;self.vault_password=None;self.vault_salt=None;self.vault_entries=[];self.vault_selected_id=None
+        self.vault_notes_dirty=False;self.vault_form_dirty=False;self.vault_entries_dirty=False;self._vault_loading_fields=False
+        self.vault_workspace=ttk.Frame(f)
+        ttk.Label(self.vault_workspace,text=tr(self.lang,"Notfallnotizen","Emergency notes"),style="CardTitle.TLabel").pack(anchor="w",pady=(5,3))
+        notes_frame=ttk.Frame(self.vault_workspace);notes_frame.pack(fill="x",pady=(0,10))
+        self.vault_notes_text=tk.Text(notes_frame,height=4,wrap="word",font=("Segoe UI",10),background=self.card_bg,foreground=self.text_fg,insertbackground=self.text_fg,selectbackground=self.accent,relief="solid",bd=1,padx=8,pady=7)
+        notes_scroll=ttk.Scrollbar(notes_frame,orient="vertical",command=self.vault_notes_text.yview);self.vault_notes_text.configure(yscrollcommand=notes_scroll.set)
+        self.vault_notes_text.pack(side="left",fill="both",expand=True);notes_scroll.pack(side="right",fill="y");self.vault_notes_text.bind("<KeyRelease>",self.mark_vault_notes_dirty)
+        ttk.Label(self.vault_workspace,text=tr(self.lang,"Gespeicherte Websites und Apps","Saved websites and apps"),style="CardTitle.TLabel").pack(anchor="w",pady=(5,3))
+        tree_frame=ttk.Frame(self.vault_workspace);tree_frame.pack(fill="x",pady=(0,8))
+        self.vault_tree=ttk.Treeview(tree_frame,columns=("kind","service","username"),show="headings",height=5,selectmode="browse")
+        for col,label,width in (("kind",tr(self.lang,"Typ","Type"),90),("service",tr(self.lang,"Website / App","Website / App"),210),("username",tr(self.lang,"Benutzername / E-Mail","Username / email"),230)):
+            self.vault_tree.heading(col,text=label);self.vault_tree.column(col,width=width,minwidth=70,stretch=True)
+        tree_scroll=ttk.Scrollbar(tree_frame,orient="vertical",command=self.vault_tree.yview);self.vault_tree.configure(yscrollcommand=tree_scroll.set)
+        self.vault_tree.pack(side="left",fill="x",expand=True);tree_scroll.pack(side="right",fill="y")
+        self.vault_tree.bind("<<TreeviewSelect>>",self.select_vault_entry);self.vault_tree.bind("<Double-1>",lambda _event:self.open_vault_target())
+        ttk.Label(self.vault_workspace,text=tr(self.lang,"Eintrag ansehen oder bearbeiten","View or edit an entry"),style="CardTitle.TLabel").pack(anchor="w",pady=(5,3))
+        fields=ttk.Frame(self.vault_workspace);fields.pack(fill="x",pady=(0,6));fields.grid_columnconfigure(0,weight=1);fields.grid_columnconfigure(1,weight=1)
+        self.vault_service_var=tk.StringVar();self.vault_kind_var=tk.StringVar(value=tr(self.lang,"Webseite","Website"));self.vault_target_var=tk.StringVar();self.vault_username_var=tk.StringVar();self.vault_entry_password_var=tk.StringVar()
+        def add_field(label,var,row,column,show=None):
+            box=ttk.Frame(fields);box.grid(row=row,column=column,padx=(0,8),pady=4,sticky="ew");ttk.Label(box,text=label).pack(anchor="w")
+            entry=ttk.Entry(box,textvariable=var,show=show);entry.pack(fill="x",pady=(2,0));return entry
+        add_field(tr(self.lang,"Name (z. B. Google)","Name (e.g. Google)"),self.vault_service_var,0,0)
+        kind_box=ttk.Frame(fields);kind_box.grid(row=0,column=1,padx=(0,8),pady=4,sticky="ew");ttk.Label(kind_box,text=tr(self.lang,"Art","Type")).pack(anchor="w")
+        self.vault_kind_combo=ttk.Combobox(kind_box,textvariable=self.vault_kind_var,values=(tr(self.lang,"Webseite","Website"),"App"),state="readonly");self.vault_kind_combo.pack(fill="x",pady=(2,0))
+        target_box=ttk.Frame(fields);target_box.grid(row=1,column=0,columnspan=2,padx=(0,8),pady=4,sticky="ew");ttk.Label(target_box,text=tr(self.lang,"Webadresse oder Programmdatei","Website address or application file")).pack(anchor="w")
+        target_row=ttk.Frame(target_box);target_row.pack(fill="x",pady=(2,0));self.vault_target_entry=ttk.Entry(target_row,textvariable=self.vault_target_var);self.vault_target_entry.pack(side="left",fill="x",expand=True)
+        self.round_button(target_row,text=tr(self.lang,"App auswählen…","Choose app…"),command=self.browse_vault_target).pack(side="left",padx=(6,0))
+        add_field(tr(self.lang,"Benutzername oder E-Mail","Username or email"),self.vault_username_var,2,0)
+        password_box=ttk.Frame(fields);password_box.grid(row=2,column=1,padx=(0,8),pady=4,sticky="ew");ttk.Label(password_box,text=tr(self.lang,"Passwort","Password")).pack(anchor="w")
+        password_row=ttk.Frame(password_box);password_row.pack(fill="x",pady=(2,0));self.vault_password_entry=ttk.Entry(password_row,textvariable=self.vault_entry_password_var,show="*");self.vault_password_entry.pack(side="left",fill="x",expand=True)
+        self.vault_password_visible=False;self.vault_password_toggle=self.round_button(password_row,text=tr(self.lang,"Anzeigen","Show"),command=self.toggle_vault_entry_password);self.vault_password_toggle.pack(side="left",padx=(6,0))
+        ttk.Label(fields,text=tr(self.lang,"Notizen zum Eintrag","Entry notes")).grid(row=3,column=0,columnspan=2,sticky="w",pady=(4,0))
+        self.vault_entry_notes=tk.Text(fields,height=3,wrap="word",font=("Segoe UI",10),background=self.card_bg,foreground=self.text_fg,insertbackground=self.text_fg,selectbackground=self.accent,relief="solid",bd=1,padx=8,pady=7)
+        self.vault_entry_notes.grid(row=4,column=0,columnspan=2,pady=(2,5),sticky="ew");self.vault_entry_notes.bind("<KeyRelease>",self.mark_vault_form_dirty)
+        for variable in (self.vault_service_var,self.vault_kind_var,self.vault_target_var,self.vault_username_var,self.vault_entry_password_var):variable.trace_add("write",self.mark_vault_form_dirty)
+        actions=ttk.Frame(self.vault_workspace);actions.pack(anchor="w",fill="x",pady=(3,6))
+        self.round_button(actions,text=tr(self.lang,"Neu","New"),command=self.new_vault_entry).pack(side="left",padx=(0,6))
+        self.round_button(actions,text=tr(self.lang,"Eintrag speichern","Save entry"),command=self.save_vault_entry,style="Accent.TButton").pack(side="left",padx=(0,6))
+        self.round_button(actions,text=tr(self.lang,"Website / App öffnen","Open website / app"),command=self.open_vault_target).pack(side="left",padx=(0,6))
+        self.round_button(actions,text=tr(self.lang,"Ausgewählten Eintrag löschen","Delete selected entry"),command=self.delete_vault_entry).pack(side="left")
+        self.round_button(self.vault_workspace,text=tr(self.lang,"Notizen verschlüsselt speichern","Save notes encrypted"),command=self.save_vault).pack(anchor="e",pady=(0,5))
 
     def derive_key(self,password,salt):
         kdf=PBKDF2HMAC(algorithm=hashes.SHA256(),length=32,salt=salt,iterations=600000)
@@ -769,31 +977,176 @@ class LifeTools(tk.Tk):
 
     def open_vault(self):
         if Fernet is None:
-            messagebox.showerror(APP,"Kryptografie-Modul fehlt.");return
+            messagebox.showerror(APP,tr(self.lang,"Kryptografie-Modul fehlt.","Cryptography module is missing."));return
         path=self.base/"emergency.enc"
-        password=simpledialog.askstring(APP,tr(self.lang,"Passwort eingeben:","Enter password:"),show="*")
+        password=simpledialog.askstring(APP,tr(self.lang,"Master-Passwort eingeben:","Enter master password:"),show="*",parent=self)
         if password is None:return
-        text=""
-        if path.exists():
-            try:
-                blob=json.loads(path.read_text(encoding="utf-8"));salt=bytes.fromhex(blob["salt"]);token=blob["data"].encode()
-                text=Fernet(self.derive_key(password,salt)).decrypt(token).decode("utf-8")
-            except Exception:
-                messagebox.showerror(APP,tr(self.lang,"Falsches Passwort oder beschädigte Datei.","Wrong password or damaged file."));return
+        is_new=not path.exists();legacy=False
+        if is_new:
+            if len(password)<8:
+                messagebox.showerror(APP,tr(self.lang,"Das Master-Passwort muss mindestens 8 Zeichen haben.","The master password must have at least 8 characters."));return
+            confirm=simpledialog.askstring(APP,tr(self.lang,"Master-Passwort wiederholen:","Confirm master password:"),show="*",parent=self)
+            if not password or password!=confirm:
+                messagebox.showerror(APP,tr(self.lang,"Passwörter stimmen nicht überein.","Passwords do not match."));return
+            salt=os.urandom(16);notes="";entries=[]
         else:
-            confirm=simpledialog.askstring(APP,tr(self.lang,"Passwort wiederholen:","Confirm password:"),show="*")
-            if not password or password!=confirm:messagebox.showerror(APP,tr(self.lang,"Passwörter stimmen nicht überein.","Passwords do not match."));return
-            self.vault_salt=os.urandom(16); self.vault_password=password
-        if path.exists():self.vault_salt=salt;self.vault_password=password
-        self.emergency=True;self.vault_text.config(state="normal");self.vault_text.delete("1.0","end");self.vault_text.insert("1.0",text)
+            try:
+                blob=json.loads(path.read_text(encoding="utf-8"));salt=bytes.fromhex(blob["salt"]);token=blob["data"].encode("ascii")
+                plaintext=Fernet(self.derive_key(password,salt)).decrypt(token).decode("utf-8")
+                try:parsed=json.loads(plaintext)
+                except json.JSONDecodeError:parsed=None
+                if isinstance(parsed,dict) and parsed.get("format")=="LifeToolsVault":
+                    notes=str(parsed.get("notes",""));entries=[]
+                    for item in parsed.get("entries",[]):
+                        if not isinstance(item,dict):continue
+                        entries.append({"id":str(item.get("id") or uuid.uuid4().hex),"kind":str(item.get("kind","Website")),"service":str(item.get("service","")),"target":str(item.get("target","")),"username":str(item.get("username","")),"password":str(item.get("password","")),"notes":str(item.get("notes",""))})
+                else:notes=plaintext;entries=[];legacy=True
+            except Exception:
+                messagebox.showerror(APP,tr(self.lang,"Falsches Passwort oder beschädigte Tresordatei.","Wrong password or damaged vault file."));return
+        self.vault_salt=salt;self.vault_password=password;self.vault_entries=entries;self.vault_entries_dirty=False;self.vault_unlocked=True;self.emergency=True
+        self._vault_loading_fields=True;self.vault_notes_text.delete("1.0","end");self.vault_notes_text.insert("1.0",notes);self._vault_loading_fields=False
+        self.vault_notes_dirty=False;self.vault_form_dirty=False;self.refresh_vault_entries();self.vault_workspace.pack(fill="both",expand=True,pady=(3,0))
+        self.vault_open_button.configure(state="disabled");self.vault_lock_button.configure(state="normal")
+        self.vault_status.configure(text=tr(self.lang,"Tresor entsperrt · Daten werden nur lokal verschlüsselt gespeichert.","Vault unlocked · data is encrypted locally."))
+        if is_new or legacy:
+            if not self.save_vault(silent=True):self.lock_vault(prompt=False);return
+            if legacy:self.vault_status.configure(text=tr(self.lang,"Alte Notizen wurden erhalten und in das neue Tresorformat migriert.","Legacy notes were preserved and migrated to the new vault format."))
 
-    def save_vault(self):
-        if not self.emergency:
-            messagebox.showwarning(APP,tr(self.lang,"Bitte zuerst den Notfallordner entsperren.","Unlock the vault first."));return
-        text=self.vault_text.get("1.0","end-1c")
-        token=Fernet(self.derive_key(self.vault_password,self.vault_salt)).encrypt(text.encode("utf-8"))
-        (self.base/"emergency.enc").write_text(json.dumps({"salt":self.vault_salt.hex(),"data":token.decode()}),encoding="utf-8")
-        messagebox.showinfo(APP,tr(self.lang,"Verschlüsselt gespeichert.","Saved encrypted."))
+    def refresh_vault_entries(self,select_id=None):
+        for item in self.vault_tree.get_children():self.vault_tree.delete(item)
+        for entry in self.vault_entries:
+            kind=tr(self.lang,"Webseite","Website") if entry.get("kind","Website") in ("Website","Webseite") else "App"
+            self.vault_tree.insert("","end",iid=entry["id"],values=(kind,entry.get("service",""),entry.get("username","")))
+        if select_id and self.vault_tree.exists(select_id):
+            self.vault_tree.selection_set(select_id);self.vault_tree.focus(select_id);self.vault_tree.see(select_id);self.load_vault_entry(select_id)
+
+    def select_vault_entry(self,_event=None):
+        selection=self.vault_tree.selection()
+        if not selection:return
+        selected_id=selection[0]
+        if self.vault_form_dirty:
+            if not messagebox.askyesno(APP,tr(self.lang,"Ungespeicherte Änderungen am Formular verwerfen?","Discard unsaved form changes?")):
+                if self.vault_selected_id and self.vault_tree.exists(self.vault_selected_id):self.vault_tree.selection_set(self.vault_selected_id)
+                else:self.vault_tree.selection_remove(selected_id)
+                return
+            self.vault_form_dirty=False
+        self.load_vault_entry(selected_id)
+
+    def load_vault_entry(self,entry_id):
+        entry=next((item for item in self.vault_entries if item["id"]==entry_id),None)
+        if not entry:return
+        self._vault_loading_fields=True;self.vault_selected_id=entry_id
+        kind=entry.get("kind","Website");self.vault_kind_var.set(tr(self.lang,"Webseite","Website") if kind in ("Website","Webseite") else "App")
+        self.vault_service_var.set(entry.get("service",""));self.vault_target_var.set(entry.get("target",""));self.vault_username_var.set(entry.get("username",""));self.vault_entry_password_var.set(entry.get("password",""))
+        self.vault_entry_notes.delete("1.0","end");self.vault_entry_notes.insert("1.0",entry.get("notes",""))
+        self.vault_password_visible=False;self.vault_password_entry.configure(show="*");self.vault_password_toggle.configure(text=tr(self.lang,"Anzeigen","Show"))
+        self._vault_loading_fields=False;self.vault_form_dirty=False
+
+    def mark_vault_notes_dirty(self,_event=None):
+        if self.vault_unlocked and not self._vault_loading_fields:self.vault_notes_dirty=True
+
+    def mark_vault_form_dirty(self,*_args):
+        if self.vault_unlocked and not self._vault_loading_fields:self.vault_form_dirty=True
+
+    def new_vault_entry(self):
+        if self.vault_form_dirty and not messagebox.askyesno(APP,tr(self.lang,"Ungespeicherte Änderungen verwerfen?","Discard unsaved changes?")):return
+        self._vault_loading_fields=True;self.vault_selected_id=None;self.vault_tree.selection_remove(self.vault_tree.selection())
+        self.vault_service_var.set("");self.vault_kind_var.set(tr(self.lang,"Webseite","Website"));self.vault_target_var.set("");self.vault_username_var.set("");self.vault_entry_password_var.set("");self.vault_entry_notes.delete("1.0","end")
+        self.vault_password_visible=False;self.vault_password_entry.configure(show="*");self.vault_password_toggle.configure(text=tr(self.lang,"Anzeigen","Show"));self._vault_loading_fields=False;self.vault_form_dirty=False
+
+    def toggle_vault_entry_password(self):
+        self.vault_password_visible=not self.vault_password_visible;self.vault_password_entry.configure(show="" if self.vault_password_visible else "*")
+        self.vault_password_toggle.configure(text=tr(self.lang,"Verbergen","Hide") if self.vault_password_visible else tr(self.lang,"Anzeigen","Show"))
+
+    def browse_vault_target(self):
+        target=filedialog.askopenfilename(title=tr(self.lang,"Programmdatei auswählen","Choose application file"),filetypes=[(tr(self.lang,"Programme","Applications"),"*.exe *.lnk *.bat"),(tr(self.lang,"Alle Dateien","All files"),"*.*")])
+        if target:
+            self._vault_loading_fields=True;self.vault_kind_var.set("App");self.vault_target_var.set(target);self._vault_loading_fields=False;self.vault_form_dirty=True
+
+    def save_vault_entry(self):
+        if not self.vault_unlocked:messagebox.showwarning(APP,tr(self.lang,"Bitte zuerst den Tresor entsperren.","Unlock the vault first."));return False
+        service=self.vault_service_var.get().strip();kind=self.vault_kind_var.get().strip();target=self.vault_target_var.get().strip()
+        if not service or not target:messagebox.showwarning(APP,tr(self.lang,"Bitte Name und Website-Adresse bzw. Programmdatei angeben.","Enter a name and a website address or application file."));return False
+        if kind==tr(self.lang,"Webseite","Website"):
+            if "://" not in target:target="https://"+target
+            parsed=urllib.parse.urlparse(target)
+            if parsed.scheme not in ("http","https") or not parsed.netloc:messagebox.showwarning(APP,tr(self.lang,"Bitte eine gültige HTTP- oder HTTPS-Adresse eingeben.","Enter a valid HTTP or HTTPS address."));return False
+            kind="Website"
+        else:kind="App"
+        entry={"id":self.vault_selected_id or uuid.uuid4().hex,"kind":kind,"service":service,"target":target,"username":self.vault_username_var.get().strip(),"password":self.vault_entry_password_var.get(),"notes":self.vault_entry_notes.get("1.0","end-1c").strip()}
+        previous_entries=[dict(item) for item in self.vault_entries];previous_entries_dirty=self.vault_entries_dirty
+        existing=next((i for i,item in enumerate(self.vault_entries) if item["id"]==entry["id"]),None)
+        if existing is None:self.vault_entries.append(entry)
+        else:self.vault_entries[existing]=entry
+        self.vault_entries_dirty=True;self.vault_form_dirty=True
+        self.refresh_vault_entries(select_id=entry["id"])
+        if not self.save_vault(silent=True):
+            self.vault_entries=previous_entries;self.vault_entries_dirty=previous_entries_dirty;self.refresh_vault_entries();self.vault_form_dirty=True;return False
+        self.vault_form_dirty=False;self.vault_entries_dirty=False;self.vault_status.configure(text=tr(self.lang,"Eintrag verschlüsselt gespeichert.","Entry saved encrypted."));return True
+
+    def delete_vault_entry(self):
+        if not self.vault_unlocked:return
+        entry_id=self.vault_selected_id
+        if not entry_id:messagebox.showwarning(APP,tr(self.lang,"Bitte zuerst einen Eintrag auswählen.","Select an entry first."));return
+        entry=next((item for item in self.vault_entries if item["id"]==entry_id),None)
+        if not entry:return
+        if not messagebox.askyesno(APP,tr(self.lang,f"Eintrag „{entry.get('service','')}“ wirklich aus dem Tresor löschen?","Delete ‘{entry.get('service','')}’ from the vault?")):return
+        if self.vault_form_dirty and not messagebox.askyesno(APP,tr(self.lang,"Ungespeicherte Formularänderungen verwerfen und den ausgewählten Eintrag löschen?","Discard unsaved form changes and delete the selected entry?")):return
+        self.vault_entries=[item for item in self.vault_entries if item["id"]!=entry_id];self.vault_form_dirty=False;self.vault_entries_dirty=True
+        self.new_vault_entry()
+        if not self.save_vault(silent=True):self.vault_entries_dirty=True
+
+    def open_vault_target(self):
+        if not self.vault_unlocked:return
+        target=self.vault_target_var.get().strip()
+        if not target:messagebox.showwarning(APP,tr(self.lang,"Für diesen Eintrag ist kein Link oder Programm angegeben.","This entry has no link or application."));return
+        if self.vault_kind_var.get()==tr(self.lang,"Webseite","Website"):
+            if "://" not in target:target="https://"+target
+            parsed=urllib.parse.urlparse(target)
+            if parsed.scheme not in ("http","https") or not parsed.netloc:messagebox.showwarning(APP,tr(self.lang,"Ungültige Website-Adresse.","Invalid website address."));return
+            if not webbrowser.open(target):messagebox.showwarning(APP,tr(self.lang,"Der Browser konnte die Website nicht öffnen.","The browser could not open the website."));return
+        else:
+            path=Path(os.path.expandvars(target)).expanduser()
+            if not path.is_file():messagebox.showwarning(APP,tr(self.lang,"Programmdatei nicht gefunden. Bitte den Pfad prüfen.","Application file not found. Check the path."));return
+            if sys.platform=="win32":os.startfile(str(path))
+            else:subprocess.Popen([str(path)],close_fds=True)
+        self.vault_status.configure(text=tr(self.lang,"Website oder App geöffnet.","Website or app opened."))
+
+    def save_vault(self,silent=False):
+        if not self.vault_unlocked:messagebox.showwarning(APP,tr(self.lang,"Bitte zuerst den Tresor entsperren.","Unlock the vault first."));return False
+        notes=self.vault_notes_text.get("1.0","end-1c");body={"format":"LifeToolsVault","schema":2,"notes":notes,"entries":self.vault_entries}
+        token=Fernet(self.derive_key(self.vault_password,self.vault_salt)).encrypt(json.dumps(body,ensure_ascii=False,separators=(",",":")).encode("utf-8"))
+        path=self.base/"emergency.enc";temp_path=None
+        try:
+            with tempfile.NamedTemporaryFile("w",encoding="utf-8",dir=self.base,prefix="emergency-",suffix=".tmp",delete=False) as handle:
+                json.dump({"salt":self.vault_salt.hex(),"data":token.decode("ascii")},handle);temp_path=Path(handle.name)
+            os.replace(temp_path,path)
+        except Exception as exc:
+            if temp_path:
+                try:temp_path.unlink(missing_ok=True)
+                except OSError:pass
+            messagebox.showerror(APP,tr(self.lang,f"Tresor konnte nicht gespeichert werden: {exc}",f"Could not save vault: {exc}"));return False
+        self.vault_notes_dirty=False;self.vault_entries_dirty=False
+        if not silent:messagebox.showinfo(APP,tr(self.lang,"Tresor verschlüsselt gespeichert.","Vault saved encrypted."))
+        return True
+
+    def lock_vault(self,prompt=True):
+        if not getattr(self,"vault_unlocked",False):return True
+        if prompt and (self.vault_notes_dirty or self.vault_form_dirty or self.vault_entries_dirty):
+            choice=messagebox.askyesnocancel(APP,tr(self.lang,"Änderungen vor dem Sperren verschlüsselt speichern?","Save changes encrypted before locking?"))
+            if choice is None:return False
+            if choice:
+                if self.vault_form_dirty:
+                    if not self.save_vault_entry():return False
+                elif self.vault_notes_dirty or self.vault_entries_dirty:
+                    if not self.save_vault(silent=True):return False
+        self.vault_workspace.pack_forget();self._vault_loading_fields=True
+        self.vault_notes_text.delete("1.0","end");self.vault_entry_notes.delete("1.0","end");self.vault_service_var.set("");self.vault_kind_var.set(tr(self.lang,"Webseite","Website"));self.vault_target_var.set("");self.vault_username_var.set("");self.vault_entry_password_var.set("")
+        self.vault_password_visible=False;self.vault_password_entry.configure(show="*");self.vault_password_toggle.configure(text=tr(self.lang,"Anzeigen","Show"));self._vault_loading_fields=False
+        self.vault_entries=[];self.vault_selected_id=None;self.vault_form_dirty=False;self.vault_notes_dirty=False;self.vault_entries_dirty=False
+        for item in self.vault_tree.get_children():self.vault_tree.delete(item)
+        self.vault_password=None;self.vault_salt=None;self.vault_unlocked=False;self.emergency=None
+        self.vault_open_button.configure(state="normal");self.vault_lock_button.configure(state="disabled");self.vault_status.configure(text=tr(self.lang,"Tresor ist gesperrt.","Vault is locked."));return True
 
     def build_files(self):
         f=ttk.Frame(self.file_tab,padding=18);f.pack(fill="both",expand=True)
@@ -808,7 +1161,7 @@ class LifeTools(tk.Tk):
         self.search_term=tk.StringVar();ttk.Entry(f,textvariable=self.search_term,width=28).grid(row=0,column=1,padx=6,sticky="ew")
         self.search_button=self.round_button(f,text=tr(self.lang,"Ordner wählen & suchen","Choose folder & search"),command=self.search_files)
         self.search_button.grid(row=0,column=2,padx=4)
-        results = ttk.Frame(f); results.grid(row=1,column=0,columnspan=3,sticky="nsew",pady=10)
+        results=ttk.Frame(f);results.grid(row=1,column=0,columnspan=3,sticky="nsew",pady=10)
         results.grid_rowconfigure(0,weight=1);results.grid_columnconfigure(0,weight=1)
         self.search_results=tk.Listbox(results,activestyle="dotbox",borderwidth=0,highlightthickness=1)
         search_scroll=ttk.Scrollbar(results,orient="vertical",command=self.search_results.yview)
@@ -816,8 +1169,11 @@ class LifeTools(tk.Tk):
         self.search_results.grid(row=0,column=0,sticky="nsew");search_scroll.grid(row=0,column=1,sticky="ns")
         self.search_status=ttk.Label(f,text="",style="Sub.TLabel")
         self.search_status.grid(row=2,column=0,columnspan=3,sticky="w",pady=(0,4))
+        actions=ttk.Frame(f);actions.grid(row=3,column=0,columnspan=3,sticky="w",pady=(2,0))
+        self.round_button(actions,text=tr(self.lang,"Ausgewählte Datei in Papierkorb","Move selected file to Recycle Bin"),command=self.delete_selected_search).pack(side="left")
         f.rowconfigure(1,weight=1);f.columnconfigure(1,weight=1)
-        self.search_results.bind("<Double-1>",lambda e:self.open_selected_search())
+        self.search_results.bind("<Double-1>",lambda _event:self.open_selected_search())
+        self.search_results.bind("<Delete>",self.search_delete_key)
 
     def search_files(self):
         root=filedialog.askdirectory(title=tr(self.lang,"Suchordner wählen","Choose search folder"))
@@ -852,11 +1208,52 @@ class LifeTools(tk.Tk):
     def open_selected_search(self):
         sel=self.search_results.curselection()
         if not sel:return
-        path=self.search_results.get(sel[0])
-        if Path(path).exists():os.startfile(path) if sys.platform=="win32" else webbrowser.open(Path(path).as_uri())
+        path=Path(self.search_results.get(sel[0]))
+        if path.is_file():os.startfile(str(path)) if sys.platform=="win32" else webbrowser.open(path.as_uri())
+
+    def _move_file_to_recycle_bin(self,path,source):
+        path=Path(path)
+        if not path.is_file():
+            messagebox.showwarning(APP,tr(self.lang,"Bitte eine vorhandene Datei auswählen.","Select an existing file."));return False
+        if send2trash is None:
+            messagebox.showerror(APP,tr(self.lang,"Papierkorb-Funktion ist nicht verfügbar.","Recycle Bin support is unavailable."));return False
+        prompt=tr(self.lang,f"Diese Datei in den Papierkorb verschieben?\n\n{path}",f"Move this file to the Recycle Bin?\n\n{path}")
+        if not messagebox.askyesno(APP,prompt):return False
+        try:
+            send2trash(str(path))
+            status=tr(self.lang,f"In den Papierkorb verschoben: {path.name}",f"Moved to Recycle Bin: {path.name}")
+            if source=="search" and hasattr(self,"search_status"):self.search_status.configure(text=status)
+            if source=="duplicates" and hasattr(self,"duplicate_status"):self.duplicate_status.configure(text=status)
+            return True
+        except Exception as exc:
+            messagebox.showerror(APP,tr(self.lang,f"Datei konnte nicht in den Papierkorb verschoben werden: {exc}",f"Could not move file to Recycle Bin: {exc}"));return False
+
+    def delete_selected_search(self):
+        selection=self.search_results.curselection()
+        if not selection:return
+        index=selection[0];path=self.search_results.get(index)
+        if self._move_file_to_recycle_bin(path,"search"):self.search_results.delete(index)
+
+    def search_delete_key(self,_event=None):
+        self.delete_selected_search();return "break"
+
+    def open_selected_duplicate(self):
+        selection=self.dup_results.curselection()
+        if not selection:return
+        path=Path(self.dup_results.get(selection[0]).strip())
+        if path.is_file():os.startfile(str(path)) if sys.platform=="win32" else webbrowser.open(path.as_uri())
+
+    def delete_selected_duplicate(self):
+        selection=self.dup_results.curselection()
+        if not selection:return
+        index=selection[0];path=self.dup_results.get(index).strip()
+        if self._move_file_to_recycle_bin(path,"duplicates"):self.dup_results.delete(index)
+
+    def duplicates_delete_key(self,_event=None):
+        self.delete_selected_duplicate();return "break"
 
     def build_duplicates(self,f):
-        duplicate_intro=ttk.Label(f,text=tr(self.lang,"Finde Dateien mit identischem Inhalt. Es wird nichts gelöscht.","Find files with identical contents. Nothing is deleted."),style="Sub.TLabel",wraplength=760)
+        duplicate_intro=ttk.Label(f,text=tr(self.lang,"Finde Dateien mit identischem Inhalt. Doppelklick öffnet eine Datei; Löschen verschiebt sie nach Bestätigung in den Papierkorb.","Find identical files. Double-click to open a file; delete moves it to the Recycle Bin after confirmation."),style="Sub.TLabel",wraplength=760)
         duplicate_intro.pack(anchor="w");self.responsive_wrap(f,duplicate_intro,margin=32)
         self.duplicate_button=self.round_button(f,text=tr(self.lang,"Ordner durchsuchen","Scan folder"),command=self.find_duplicates)
         self.duplicate_button.pack(anchor="w",pady=8)
@@ -866,6 +1263,10 @@ class LifeTools(tk.Tk):
         duplicate_scroll=ttk.Scrollbar(results,orient="vertical",command=self.dup_results.yview)
         self.dup_results.configure(yscrollcommand=duplicate_scroll.set)
         self.dup_results.pack(side="left",fill="both",expand=True);duplicate_scroll.pack(side="right",fill="y")
+        actions=ttk.Frame(f);actions.pack(anchor="w",fill="x",pady=(3,0))
+        self.round_button(actions,text=tr(self.lang,"Ausgewählte Datei in Papierkorb","Move selected file to Recycle Bin"),command=self.delete_selected_duplicate).pack(side="left")
+        self.dup_results.bind("<Double-1>",lambda _event:self.open_selected_duplicate())
+        self.dup_results.bind("<Delete>",self.duplicates_delete_key)
 
     def find_duplicates(self):
         root=filedialog.askdirectory(title=tr(self.lang,"Zu prüfenden Ordner wählen","Choose folder to scan"))
