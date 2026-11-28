@@ -1,0 +1,30 @@
+#define AppName "LifeTools"
+#define AppVersion "0.1.0"
+[Setup]
+AppId={{5A28A93E-19A2-4A22-8894-A80AAE9B16F2}
+AppName={#AppName}
+AppVersion={#AppVersion}
+AppPublisher=LifeTools
+DefaultDirName={localappdata}\Programs\LifeTools
+DefaultGroupName=LifeTools
+OutputDir=dist
+OutputBaseFilename=LifeTools-Setup
+PrivilegesRequired=lowest
+PrivilegesRequiredOverridesAllowed=dialog
+UninstallDisplayIcon={app}\LifeTools.exe
+ArchitecturesInstallIn64BitMode=x64
+Compression=lzma2
+SolidCompression=yes
+WizardStyle=modern
+[Languages]
+Name: "german"; MessagesFile: "compiler:Languages\German.isl"
+Name: "english"; MessagesFile: "compiler:Default.isl"
+[Tasks]
+Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional icons:"; Flags: unchecked
+[Files]
+Source: "dist\LifeTools.exe"; DestDir: "{app}"; Flags: ignoreversion
+[Icons]
+Name: "{group}\LifeTools"; Filename: "{app}\LifeTools.exe"
+Name: "{autodesktop}\LifeTools"; Filename: "{app}\LifeTools.exe"; Tasks: desktopicon
+[Run]
+Filename: "{app}\LifeTools.exe"; Description: "Launch LifeTools"; Flags: nowait postinstall skipifsilent
