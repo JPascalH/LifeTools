@@ -7,7 +7,7 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
 
 APP = "LifeTools"
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 REPO = "JPascalH/LifeTools"
 
 try:

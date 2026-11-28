@@ -18,7 +18,7 @@ The interface uses a modern Windows 11-inspired Sun Valley theme and follows the
 
 ## Build on Windows
 
-GitHub Actions builds `LifeTools.exe` and a per-user `LifeTools-Setup.exe` on each version tag. The installer uses Inno Setup with `PrivilegesRequired=lowest` and installs under the current user's Local AppData. To build locally, install Python 3.11+, then run:
+GitHub Actions builds `LifeTools.exe` and a per-user `LifeTools-Setup.exe` on each version tag. The installer uses Inno Setup with `PrivilegesRequired=lowest` and installs under the current user's Local AppData. It adds a LifeTools shortcut to the current user's Windows Start Menu and offers a desktop shortcut, selected by default but still optional. The portable `LifeTools.exe` does not create shortcuts. To build locally, install Python 3.11+, then run:
 
 ```powershell
 py -m pip install -r requirements.txt
