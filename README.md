@@ -2,6 +2,8 @@
 
 LifeTools is a small Windows desktop app for everyday tasks. The application is designed to run without administrator rights and stores its data in the current user's AppData folder. Most functions work offline; internet access is used only to check GitHub for a newer release.
 
+The interface uses a modern Windows 11-inspired Sun Valley theme and follows the current Windows light/dark app preference at startup.
+
 ## First version
 
 - Break and water reminders while the app is running
@@ -20,7 +22,7 @@ GitHub Actions builds `LifeTools.exe` and a per-user `LifeTools-Setup.exe` on ea
 
 ```powershell
 py -m pip install -r requirements.txt
-py -m PyInstaller --noconfirm --onefile --windowed --name LifeTools --collect-all cryptography lifetools.py
+py -m PyInstaller --noconfirm --onefile --windowed --name LifeTools --collect-all cryptography --collect-all sv_ttk lifetools.py
 ```
 
 ## Data location

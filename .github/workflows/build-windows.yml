@@ -14,7 +14,7 @@ jobs:
         with:
           python-version: '3.11'
       - run: python -m pip install -r requirements.txt
-      - run: python -m PyInstaller --noconfirm --onefile --windowed --name LifeTools --collect-all cryptography lifetools.py
+      - run: python -m PyInstaller --noconfirm --onefile --windowed --name LifeTools --collect-all cryptography --collect-all sv_ttk lifetools.py
       - uses: Minionguyjpro/Inno-Setup-Action@v1.2.5
         with:
           path: LifeTools.iss

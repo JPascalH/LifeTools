@@ -7,7 +7,7 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
 
 APP = "LifeTools"
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 REPO = "JPascalH/LifeTools"
 
 try:
@@ -33,9 +33,8 @@ class LifeTools(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(f"LifeTools {VERSION}")
-        self.geometry("920x680")
-        self.minsize(760, 560)
-        self.configure(bg="#f4f7fb")
+        self.geometry("1000x720")
+        self.minsize(840, 620)
         self.base = data_dir()
         self.config_path = self.base / "settings.json"
         self.settings = self.load_settings()
@@ -59,24 +58,47 @@ class LifeTools(tk.Tk):
 
     def configure_style(self):
         style = ttk.Style(self)
-        try: style.theme_use("clam")
-        except tk.TclError: pass
-        style.configure("TFrame", background="#f4f7fb")
-        style.configure("Card.TFrame", background="white")
-        style.configure("TLabel", background="#f4f7fb", foreground="#182338", font=("Segoe UI", 10))
-        style.configure("Title.TLabel", font=("Segoe UI", 22, "bold"), foreground="#14213d")
-        style.configure("Sub.TLabel", foreground="#596579", font=("Segoe UI", 10))
-        style.configure("TButton", padding=(12, 7), font=("Segoe UI", 10))
-        style.configure("Accent.TButton", background="#2864dc", foreground="white", padding=(12, 8), font=("Segoe UI", 10, "bold"))
-        style.map("Accent.TButton", background=[("active", "#1f51b5")])
-        style.configure("Treeview", rowheight=27, font=("Segoe UI", 9))
-        style.configure("Treeview.Heading", font=("Segoe UI", 9, "bold"))
-        style.configure("TNotebook", background="#f4f7fb", borderwidth=0)
-        style.configure("TNotebook.Tab", padding=(14, 9), font=("Segoe UI", 10))
+        self.dark_mode = False
+        if sys.platform == "win32":
+            try:
+                import winreg
+                key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+                self.dark_mode = winreg.QueryValueEx(key, "AppsUseLightTheme")[0] == 0
+                winreg.CloseKey(key)
+            except (OSError, ImportError):
+                pass
+        self.app_bg = "#202020" if self.dark_mode else "#f3f5f8"
+        self.card_bg = "#2b2b2b" if self.dark_mode else "#ffffff"
+        self.text_fg = "#f3f3f3" if self.dark_mode else "#172033"
+        self.muted_fg = "#b2b2b2" if self.dark_mode else "#5f6b7a"
+        self.title_fg = "#ffffff" if self.dark_mode else "#101828"
+        self.accent = "#60cdff" if self.dark_mode else "#0078d4"
+        try:
+            import sv_ttk
+            sv_ttk.set_theme("dark" if self.dark_mode else "light")
+        except ImportError:
+            try: style.theme_use("vista" if sys.platform == "win32" and "vista" in style.theme_names() else "clam")
+            except tk.TclError: pass
+        self.configure(bg=self.app_bg)
+        style.configure("TFrame", background=self.app_bg)
+        style.configure("Card.TFrame", background=self.card_bg)
+        style.configure("TLabel", background=self.app_bg, foreground=self.text_fg, font=("Segoe UI", 10))
+        style.configure("Title.TLabel", font=("Segoe UI Variable Display", 25, "bold"), foreground=self.title_fg)
+        style.configure("Sub.TLabel", foreground=self.muted_fg, font=("Segoe UI", 10))
+        style.configure("Status.TLabel", foreground=self.accent, font=("Segoe UI", 9, "bold"))
+        style.configure("CardTitle.TLabel", background=self.card_bg, foreground=self.title_fg, font=("Segoe UI Variable Text", 12, "bold"))
+        style.configure("CardSub.TLabel", background=self.card_bg, foreground=self.muted_fg, font=("Segoe UI", 10))
+        style.configure("TButton", padding=(14, 9), font=("Segoe UI", 10))
+        style.configure("Accent.TButton", background=self.accent, foreground="#111111" if self.dark_mode else "#ffffff", padding=(16, 10), font=("Segoe UI", 10, "bold"))
+        style.map("Accent.TButton", background=[("active", "#83d8ff" if self.dark_mode else "#106ebe")])
+        style.configure("Treeview", rowheight=32, font=("Segoe UI", 10))
+        style.configure("Treeview.Heading", font=("Segoe UI", 10, "bold"))
+        style.configure("TNotebook", background=self.app_bg, borderwidth=0)
+        style.configure("TNotebook.Tab", padding=(17, 11), font=("Segoe UI", 10))
 
     def first_run_setup(self):
         win = tk.Toplevel(self); win.title("LifeTools – Einrichtung"); win.geometry("480x390"); win.resizable(False, False)
-        win.transient(self); win.grab_set(); win.configure(bg="#f4f7fb")
+        win.transient(self); win.grab_set(); win.configure(bg=self.app_bg)
         ttk.Label(win, text="Willkommen bei LifeTools", style="Title.TLabel").pack(pady=(28, 8))
         ttk.Label(win, text="Wähle deine Sprache und den Installationsumfang.", style="Sub.TLabel").pack(pady=(0, 20))
         lang = tk.StringVar(value="Deutsch")
@@ -100,7 +122,7 @@ class LifeTools(tk.Tk):
         left = ttk.Frame(header); left.pack(side="left")
         ttk.Label(left, text="LifeTools", style="Title.TLabel").pack(anchor="w")
         ttk.Label(left, text=tr(self.lang, "Deine kleinen Helfer für den Alltag", "Small helpers for everyday life"), style="Sub.TLabel").pack(anchor="w")
-        self.status = ttk.Label(header, text=tr(self.lang, "Offline nutzbar · Update-Prüfung beim Start", "Works offline · checks for updates at startup"), style="Sub.TLabel")
+        self.status = ttk.Label(header, text=tr(self.lang, "● Offline nutzbar · Update-Prüfung beim Start", "● Works offline · checks for updates at startup"), style="Status.TLabel")
         self.status.pack(side="right", anchor="e")
         self.tabs = ttk.Notebook(self); self.tabs.pack(fill="both", expand=True, padx=22, pady=(0, 18))
         self.home_tab = ttk.Frame(self.tabs); self.rem_tab = ttk.Frame(self.tabs); self.exp_tab = ttk.Frame(self.tabs); self.safe_tab = ttk.Frame(self.tabs); self.file_tab = ttk.Frame(self.tabs)
@@ -109,8 +131,8 @@ class LifeTools(tk.Tk):
 
     def card(self, parent, title, detail):
         f=ttk.Frame(parent, style="Card.TFrame", padding=16); f.pack(fill="x", padx=8, pady=7)
-        ttk.Label(f,text=title,font=("Segoe UI",12,"bold"),background="white").pack(anchor="w")
-        ttk.Label(f,text=detail,style="Sub.TLabel",background="white",wraplength=780).pack(anchor="w",pady=(5,0))
+        ttk.Label(f,text=title,style="CardTitle.TLabel").pack(anchor="w")
+        ttk.Label(f,text=detail,style="CardSub.TLabel",wraplength=840).pack(anchor="w",pady=(7,0))
 
     def build_home(self):
         ttk.Label(self.home_tab,text=tr(self.lang,"Willkommen!","Welcome!"),style="Title.TLabel").pack(anchor="w",padx=16,pady=(18,8))
