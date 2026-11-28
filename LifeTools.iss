@@ -1,9 +1,10 @@
 #define AppName "LifeTools"
-#define AppVersion "0.3.1"
+#define AppVersion "0.4.0"
 [Setup]
 AppId={{5A28A93E-19A2-4A22-8894-A80AAE9B16F2}
 AppName={#AppName}
 AppVersion={#AppVersion}
+SetupIconFile=assets\lifetools.ico
 AppPublisher=LifeTools
 DefaultDirName={localappdata}\Programs\LifeTools
 DefaultGroupName=LifeTools
