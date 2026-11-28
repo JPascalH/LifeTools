@@ -1,13 +1,14 @@
 """LifeTools: kleine Offline-Alltagshelfer für Windows."""
 from __future__ import annotations
-import os, sys, json, sqlite3, hashlib, shutil, threading, time, webbrowser, urllib.request
+import os, sys, json, sqlite3, hashlib, shutil, threading, time, webbrowser, urllib.request, urllib.parse, subprocess, tempfile, re
 from pathlib import Path
 from datetime import datetime
 import tkinter as tk
+from tkinter import font as tkfont
 from tkinter import ttk, filedialog, messagebox, simpledialog
 
 APP = "LifeTools"
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 REPO = "JPascalH/LifeTools"
 
 try:
@@ -29,6 +30,89 @@ def tr(lang, de, en):
     return de if lang == "Deutsch" else en
 
 
+def draw_rounded_rectangle(canvas, x1, y1, x2, y2, radius, fill, outline=None, tag="rounded"):
+    outline = outline or fill
+    canvas.create_arc(x1, y1, x1 + 2 * radius, y1 + 2 * radius, start=90, extent=90, style="pieslice", fill=fill, outline=outline, tags=tag)
+    canvas.create_arc(x2 - 2 * radius, y1, x2, y1 + 2 * radius, start=0, extent=90, style="pieslice", fill=fill, outline=outline, tags=tag)
+    canvas.create_arc(x2 - 2 * radius, y2 - 2 * radius, x2, y2, start=270, extent=90, style="pieslice", fill=fill, outline=outline, tags=tag)
+    canvas.create_arc(x1, y2 - 2 * radius, x1 + 2 * radius, y2, start=180, extent=90, style="pieslice", fill=fill, outline=outline, tags=tag)
+    canvas.create_rectangle(x1 + radius, y1, x2 - radius, y2, fill=fill, outline=outline, tags=tag)
+    canvas.create_rectangle(x1, y1 + radius, x2, y2 - radius, fill=fill, outline=outline, tags=tag)
+
+
+class RoundedButton(tk.Canvas):
+    """A small keyboard-accessible button drawn with visibly rounded corners."""
+    def __init__(self, parent, app, text, command=None, accent=False, state="normal"):
+        self.app = app
+        self.label = text
+        self.command = command
+        self.accent = accent
+        self._state = state
+        self._hover = False
+        self.button_font = tkfont.Font(master=parent, family="Segoe UI", size=10, weight="bold" if accent else "normal")
+        self.button_width = max(94, self.button_font.measure(text) + 36)
+        self.button_height = 42
+        try:
+            parent_style = parent.cget("style")
+        except tk.TclError:
+            parent_style = ""
+        self.canvas_bg = app.card_bg if parent_style == "Card.TFrame" else app.app_bg
+        super().__init__(parent, width=self.button_width, height=self.button_height, bg=self.canvas_bg, highlightthickness=0, borderwidth=0, takefocus=1, cursor="hand2")
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<Button-1>", self._invoke)
+        self.bind("<Return>", self._invoke)
+        self.bind("<space>", self._invoke)
+        self._paint()
+
+    def _palette(self):
+        if self._state == "disabled":
+            return ("#454545" if self.app.dark_mode else "#e2e5e9", self.app.muted_fg)
+        if self.accent:
+            fill = ("#8bdcff" if self._hover else self.app.accent) if self.app.dark_mode else ("#0067b8" if self._hover else self.app.accent)
+            return fill, "#111111" if self.app.dark_mode else "#ffffff"
+        fill = ("#484848" if self._hover else "#383838") if self.app.dark_mode else ("#dce5ef" if self._hover else "#e8edf3")
+        return fill, self.app.text_fg
+
+    def _paint(self):
+        self.delete("all")
+        fill, foreground = self._palette()
+        draw_rounded_rectangle(self, 1, 1, self.button_width - 1, self.button_height - 1, 14, fill)
+        self.create_text(self.button_width / 2, self.button_height / 2, text=self.label, fill=foreground, font=self.button_font)
+
+    def _on_enter(self, _event=None):
+        self._hover = True
+        self._paint()
+
+    def _on_leave(self, _event=None):
+        self._hover = False
+        self._paint()
+
+    def _invoke(self, _event=None):
+        if self._state != "disabled" and self.command:
+            self.command()
+
+    def configure(self, cnf=None, **kwargs):
+        if isinstance(cnf, dict):
+            kwargs = {**cnf, **kwargs}
+            cnf = None
+        text = kwargs.pop("text", None)
+        state = kwargs.pop("state", None)
+        command = kwargs.pop("command", None)
+        result = super().configure(cnf, **kwargs)
+        if text is not None:
+            self.label = text
+        if state is not None:
+            self._state = state
+        if command is not None:
+            self.command = command
+        if text is not None or state is not None or command is not None:
+            self._paint()
+        return result
+
+    config = configure
+
+
 class LifeTools(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -40,6 +124,8 @@ class LifeTools(tk.Tk):
         self.settings = self.load_settings()
         self.lang = self.settings.get("language", "Deutsch")
         self.emergency = None
+        self.latest_release = None
+        self.update_check_in_progress = False
         self.configure_style()
         if not self.settings.get("setup_complete"):
             if not self.first_run_setup():
@@ -112,7 +198,7 @@ class LifeTools(tk.Tk):
         def done():
             self.lang = lang.get(); self.settings.update({"language": self.lang, "setup_complete": True, "install_scope": "current_user"}); self.save_settings()
             result["ok"] = True; win.destroy()
-        ttk.Button(win, text="Starten / Continue", command=done, style="Accent.TButton").pack(pady=23)
+        self.round_button(win, text="Starten / Continue", command=done, style="Accent.TButton").pack(pady=23)
         win.protocol("WM_DELETE_WINDOW", lambda: (win.destroy()))
         self.wait_window(win)
         return result["ok"]
@@ -125,14 +211,51 @@ class LifeTools(tk.Tk):
         self.status = ttk.Label(header, text=tr(self.lang, "● Offline nutzbar · Update-Prüfung beim Start", "● Works offline · checks for updates at startup"), style="Status.TLabel")
         self.status.pack(side="right", anchor="e")
         self.tabs = ttk.Notebook(self); self.tabs.pack(fill="both", expand=True, padx=22, pady=(0, 18))
-        self.home_tab = ttk.Frame(self.tabs); self.rem_tab = ttk.Frame(self.tabs); self.exp_tab = ttk.Frame(self.tabs); self.safe_tab = ttk.Frame(self.tabs); self.file_tab = ttk.Frame(self.tabs)
-        for frame, title in [(self.home_tab, tr(self.lang,"Übersicht","Home")), (self.rem_tab,tr(self.lang,"Erinnerungen","Reminders")), (self.exp_tab,tr(self.lang,"Ausgaben","Expenses")), (self.safe_tab,tr(self.lang,"Notfallordner","Emergency vault")), (self.file_tab,tr(self.lang,"Dateiwerkzeuge","File tools"))]: self.tabs.add(frame,text=title)
-        self.build_home(); self.build_reminders(); self.build_expenses(); self.build_vault(); self.build_files()
+        self.home_tab = ttk.Frame(self.tabs); self.rem_tab = ttk.Frame(self.tabs); self.exp_tab = ttk.Frame(self.tabs); self.safe_tab = ttk.Frame(self.tabs); self.file_tab = ttk.Frame(self.tabs); self.settings_tab = ttk.Frame(self.tabs)
+        for frame, title in [(self.home_tab, tr(self.lang,"Übersicht","Home")), (self.rem_tab,tr(self.lang,"Erinnerungen","Reminders")), (self.exp_tab,tr(self.lang,"Ausgaben","Expenses")), (self.safe_tab,tr(self.lang,"Notfallordner","Emergency vault")), (self.file_tab,tr(self.lang,"Dateiwerkzeuge","File tools")), (self.settings_tab,tr(self.lang,"Einstellungen","Settings"))]: self.tabs.add(frame,text=title)
+        self.build_home(); self.build_reminders(); self.build_expenses(); self.build_vault(); self.build_files(); self.build_settings()
 
     def card(self, parent, title, detail):
-        f=ttk.Frame(parent, style="Card.TFrame", padding=16); f.pack(fill="x", padx=8, pady=7)
-        ttk.Label(f,text=title,style="CardTitle.TLabel").pack(anchor="w")
-        ttk.Label(f,text=detail,style="CardSub.TLabel",wraplength=840).pack(anchor="w",pady=(7,0))
+        canvas = tk.Canvas(parent, height=104, bg=self.app_bg, highlightthickness=0, borderwidth=0)
+        canvas.pack(fill="x", padx=8, pady=6)
+        f = ttk.Frame(canvas, style="Card.TFrame", padding=10)
+        ttk.Label(f, text=title, style="CardTitle.TLabel").pack(anchor="w")
+        detail_label = ttk.Label(f, text=detail, style="CardSub.TLabel", wraplength=840)
+        detail_label.pack(anchor="w", pady=(7, 0))
+        window = canvas.create_window(16, 12, window=f, anchor="nw")
+        def resize(event):
+            canvas.delete("card_shape")
+            draw_rounded_rectangle(canvas, 2, 2, max(4, event.width - 2), max(4, event.height - 2), 17, self.card_bg, outline="#3d3d3d" if self.dark_mode else "#e5eaf0", tag="card_shape")
+            canvas.coords(window, 16, 12)
+            canvas.itemconfigure(window, width=max(20, event.width - 32), height=max(20, event.height - 24))
+            detail_label.configure(wraplength=max(200, event.width - 72))
+            canvas.tag_raise(window)
+        canvas.bind("<Configure>", resize)
+
+    def round_button(self, parent, text, command=None, accent=False, state="normal", style=""):
+        return RoundedButton(parent, self, text, command=command, accent=accent or style == "Accent.TButton", state=state)
+
+    def rounded_panel(self, parent, padding=18, pady=8):
+        canvas = tk.Canvas(parent, height=110, bg=self.app_bg, highlightthickness=0, borderwidth=0)
+        canvas.pack(fill="x", pady=pady)
+        panel = ttk.Frame(canvas, style="Card.TFrame", padding=padding)
+        window = canvas.create_window(16, 12, window=panel, anchor="nw")
+        def resize(_event=None):
+            width = max(40, canvas.winfo_width())
+            canvas.itemconfigure(window, width=max(20, width - 32))
+            canvas.update_idletasks()
+            content_height = max(70, panel.winfo_reqheight())
+            height = content_height + 24
+            if abs(canvas.winfo_height() - height) > 2:
+                canvas.configure(height=height)
+            canvas.delete("panel_shape")
+            draw_rounded_rectangle(canvas, 2, 2, width - 2, height - 2, 18, self.card_bg, outline="#3d3d3d" if self.dark_mode else "#e5eaf0", tag="panel_shape")
+            canvas.coords(window, 16, 12)
+            canvas.itemconfigure(window, width=max(20, width - 32), height=content_height)
+            canvas.tag_lower("panel_shape")
+        canvas.bind("<Configure>", lambda event: canvas.after_idle(resize))
+        canvas.after_idle(resize)
+        return panel
 
     def build_home(self):
         ttk.Label(self.home_tab,text=tr(self.lang,"Willkommen!","Welcome!"),style="Title.TLabel").pack(anchor="w",padx=16,pady=(18,8))
@@ -151,7 +274,7 @@ class LifeTools(tk.Tk):
         ttk.Label(f,text=tr(self.lang,"Intervall in Minuten","Interval in minutes")).pack(anchor="w"); ttk.Entry(f,textvariable=self.break_min,width=12).pack(anchor="w",pady=(3,12))
         ttk.Checkbutton(f,text=tr(self.lang,"Trink-Erinnerung aktivieren","Enable water reminders"),variable=self.water_on).pack(anchor="w",pady=6)
         ttk.Label(f,text=tr(self.lang,"Intervall in Minuten","Interval in minutes")).pack(anchor="w"); ttk.Entry(f,textvariable=self.water_min,width=12).pack(anchor="w",pady=(3,14))
-        ttk.Button(f,text=tr(self.lang,"Einstellungen speichern","Save settings"),command=self.save_reminders,style="Accent.TButton").pack(anchor="w")
+        self.round_button(f,text=tr(self.lang,"Einstellungen speichern","Save settings"),command=self.save_reminders,style="Accent.TButton").pack(anchor="w")
         ttk.Label(f,text=tr(self.lang,"Hinweis: Erinnerungen erscheinen, wenn die App geöffnet ist.","Note: reminders appear while the app is open."),style="Sub.TLabel").pack(anchor="w",pady=12)
 
     def save_reminders(self):
@@ -185,12 +308,12 @@ class LifeTools(tk.Tk):
         labels=[("Betrag (€)",self.amount,12),(tr(self.lang,"Kategorie","Category"),self.category,20),(tr(self.lang,"Notiz","Note"),self.note,32),("Datum (YYYY-MM-DD)",self.expdate,14)]
         for i,(label,var,width) in enumerate(labels):
             box=ttk.Frame(form);box.grid(row=0,column=i,padx=4,sticky="w");ttk.Label(box,text=label).pack(anchor="w");ttk.Entry(box,textvariable=var,width=width).pack()
-        ttk.Button(form,text=tr(self.lang,"Hinzufügen","Add"),command=self.add_expense,style="Accent.TButton").grid(row=0,column=4,padx=6,pady=15)
+        self.round_button(form,text=tr(self.lang,"Hinzufügen","Add"),command=self.add_expense,style="Accent.TButton").grid(row=0,column=4,padx=6,pady=15)
         self.exp_tree=ttk.Treeview(f,columns=("date","amount","category","note"),show="headings",height=14)
         for col,text,w in [("date","Datum",100),("amount","Betrag",100),("category","Kategorie",150),("note","Notiz",380)]: self.exp_tree.heading(col,text=text);self.exp_tree.column(col,width=w)
         self.exp_tree.pack(fill="both",expand=True,pady=10)
         self.total_lbl=ttk.Label(f,text="",font=("Segoe UI",11,"bold"));self.total_lbl.pack(anchor="e")
-        ttk.Button(f,text=tr(self.lang,"Ausgewählten Eintrag löschen","Delete selected entry"),command=self.delete_expense).pack(anchor="e",pady=6)
+        self.round_button(f,text=tr(self.lang,"Ausgewählten Eintrag löschen","Delete selected entry"),command=self.delete_expense).pack(anchor="e",pady=6)
 
     def add_expense(self):
         try:
@@ -219,10 +342,10 @@ class LifeTools(tk.Tk):
         f=ttk.Frame(self.safe_tab,padding=18);f.pack(fill="both",expand=True)
         ttk.Label(f,text=tr(self.lang,"Passwortgeschützter Notfallordner","Password-protected emergency vault"),style="Title.TLabel").pack(anchor="w",pady=(0,10))
         ttk.Label(f,text=tr(self.lang,"Die Angaben werden lokal verschlüsselt. Das Passwort kann nicht zurückgesetzt werden; ohne Passwort sind die Daten nicht wiederherstellbar.","Information is encrypted locally. The password cannot be reset; without it, the data cannot be recovered."),style="Sub.TLabel",wraplength=780).pack(anchor="w",pady=(0,12))
-        ttk.Button(f,text=tr(self.lang,"Notfallordner öffnen / entsperren","Open / unlock vault"),command=self.open_vault,style="Accent.TButton").pack(anchor="w",pady=4)
+        self.round_button(f,text=tr(self.lang,"Notfallordner öffnen / entsperren","Open / unlock vault"),command=self.open_vault,style="Accent.TButton").pack(anchor="w",pady=4)
         self.vault_text=tk.Text(f,height=17,wrap="word",font=("Segoe UI",10),state="disabled",relief="solid",bd=1)
         self.vault_text.pack(fill="both",expand=True,pady=12)
-        ttk.Button(f,text=tr(self.lang,"Verschlüsselt speichern","Save encrypted"),command=self.save_vault).pack(anchor="e")
+        self.round_button(f,text=tr(self.lang,"Verschlüsselt speichern","Save encrypted"),command=self.save_vault).pack(anchor="e")
 
     def derive_key(self,password,salt):
         kdf=PBKDF2HMAC(algorithm=hashes.SHA256(),length=32,salt=salt,iterations=600000)
@@ -267,7 +390,7 @@ class LifeTools(tk.Tk):
     def build_search(self,f):
         ttk.Label(f,text=tr(self.lang,"Dateiname enthält","Filename contains")).grid(row=0,column=0,sticky="w")
         self.search_term=tk.StringVar();ttk.Entry(f,textvariable=self.search_term,width=34).grid(row=0,column=1,padx=6)
-        ttk.Button(f,text=tr(self.lang,"Ordner wählen & suchen","Choose folder & search"),command=self.search_files).grid(row=0,column=2,padx=4)
+        self.round_button(f,text=tr(self.lang,"Ordner wählen & suchen","Choose folder & search"),command=self.search_files).grid(row=0,column=2,padx=4)
         self.search_results=tk.Listbox(f);self.search_results.grid(row=1,column=0,columnspan=3,sticky="nsew",pady=10)
         f.rowconfigure(1,weight=1);f.columnconfigure(1,weight=1)
         self.search_results.bind("<Double-1>",lambda e:self.open_selected_search())
@@ -292,7 +415,7 @@ class LifeTools(tk.Tk):
 
     def build_duplicates(self,f):
         ttk.Label(f,text=tr(self.lang,"Finde Dateien mit identischem Inhalt. Es wird nichts gelöscht.","Find files with identical contents. Nothing is deleted."),style="Sub.TLabel").pack(anchor="w")
-        ttk.Button(f,text=tr(self.lang,"Ordner durchsuchen","Scan folder"),command=self.find_duplicates).pack(anchor="w",pady=8)
+        self.round_button(f,text=tr(self.lang,"Ordner durchsuchen","Scan folder"),command=self.find_duplicates).pack(anchor="w",pady=8)
         self.dup_results=tk.Listbox(f);self.dup_results.pack(fill="both",expand=True,pady=4)
 
     def find_duplicates(self):
@@ -327,10 +450,10 @@ class LifeTools(tk.Tk):
         ttk.Label(f,text=tr(self.lang,"Vorschau der Downloads. Dateien werden nur nach deiner Bestätigung verschoben.","Preview Downloads. Files move only after your confirmation."),style="Sub.TLabel",wraplength=760).pack(anchor="w")
         bar=ttk.Frame(f);bar.pack(fill="x",pady=8)
         self.dl_dir=tk.StringVar(value=str(Path.home()/"Downloads"));ttk.Entry(bar,textvariable=self.dl_dir).pack(side="left",fill="x",expand=True)
-        ttk.Button(bar,text=tr(self.lang,"Ordner wählen","Choose folder"),command=self.choose_download_folder).pack(side="left",padx=4)
-        ttk.Button(bar,text=tr(self.lang,"Vorschau erstellen","Create preview"),command=self.preview_downloads).pack(side="left")
+        self.round_button(bar,text=tr(self.lang,"Ordner wählen","Choose folder"),command=self.choose_download_folder).pack(side="left",padx=4)
+        self.round_button(bar,text=tr(self.lang,"Vorschau erstellen","Create preview"),command=self.preview_downloads).pack(side="left")
         self.dl_list=ttk.Treeview(f,columns=("source","target"),show="headings",height=13);self.dl_list.heading("source",text=tr(self.lang,"Datei","File"));self.dl_list.heading("target",text=tr(self.lang,"Zielordner","Destination"));self.dl_list.column("source",width=450);self.dl_list.column("target",width=220);self.dl_list.pack(fill="both",expand=True,pady=8)
-        ttk.Button(f,text=tr(self.lang,"Alle angezeigten Dateien verschieben","Move all listed files"),command=self.move_downloads,style="Accent.TButton").pack(anchor="e")
+        self.round_button(f,text=tr(self.lang,"Alle angezeigten Dateien verschieben","Move all listed files"),command=self.move_downloads,style="Accent.TButton").pack(anchor="e")
 
     def choose_download_folder(self):
         d=filedialog.askdirectory(initialdir=self.dl_dir.get());
@@ -360,19 +483,194 @@ class LifeTools(tk.Tk):
             except Exception as exc:errors.append(f"{src.name}: {exc}")
         self.preview_downloads();messagebox.showinfo(APP,tr(self.lang,f"{moved} Datei(en) verschoben.",f"Moved {moved} file(s).")+("\n"+"\n".join(errors[:10]) if errors else ""))
 
-    def check_updates(self):
+    def build_settings(self):
+        page = ttk.Frame(self.settings_tab, padding=20); page.pack(fill="both", expand=True)
+        ttk.Label(page, text=tr(self.lang, "Einstellungen", "Settings"), style="Title.TLabel").pack(anchor="w", pady=(0, 12))
+
+        updates = self.rounded_panel(page, padding=18, pady=(0, 12))
+        ttk.Label(updates, text=tr(self.lang, "Updates", "Updates"), style="CardTitle.TLabel").pack(anchor="w")
+        self.current_version_label = ttk.Label(updates, text=tr(self.lang, f"Installierte Version: {VERSION}", f"Installed version: {VERSION}"), style="CardSub.TLabel")
+        self.current_version_label.pack(anchor="w", pady=(6, 2))
+        self.update_status = ttk.Label(updates, text=tr(self.lang, "Suche beim Start automatisch nach neuen Versionen.", "LifeTools checks for new versions at startup."), style="Sub.TLabel", wraplength=800)
+        self.update_status.pack(anchor="w", pady=(4, 10))
+        actions = ttk.Frame(updates, style="Card.TFrame"); actions.pack(fill="x", pady=(0, 6))
+        self.check_update_button = self.round_button(actions, text=tr(self.lang, "Jetzt nach Updates suchen", "Check for updates now"), command=lambda: self.check_updates(automatic=False))
+        self.check_update_button.pack(side="left", padx=(0, 8))
+        self.install_update_button = self.round_button(actions, text=tr(self.lang, "Update herunterladen und installieren", "Download and install update"), command=self.download_update, state="disabled", style="Accent.TButton")
+        self.install_update_button.pack(side="left", padx=(0, 8))
+        self.round_button(actions, text=tr(self.lang, "Release-Seite öffnen", "Open release page"), command=self.open_release_page).pack(side="left")
+        self.auto_update_var = tk.BooleanVar(value=self.settings.get("auto_update", True))
+        ttk.Checkbutton(updates, text=tr(self.lang, "Beim Start automatisch nach Updates suchen", "Automatically check for updates at startup"), variable=self.auto_update_var, command=self.save_update_settings).pack(anchor="w", pady=(4, 8))
+        ttk.Label(updates, text=tr(self.lang, "LifeTools lädt ein Update nur nach deiner Bestätigung. Die Setup-Datei aktualisiert die Programmdateien; persönliche Daten bleiben im separaten Datenordner.", "LifeTools downloads an update only after you confirm. Setup updates program files; personal data stays in its separate data folder."), style="CardSub.TLabel", wraplength=820).pack(anchor="w")
+        ttk.Label(updates, text=tr(self.lang, "Änderungen in der neuesten Version", "What's new in the latest version"), style="CardTitle.TLabel").pack(anchor="w", pady=(14, 6))
+        notes_frame = ttk.Frame(updates, style="Card.TFrame"); notes_frame.pack(fill="x")
+        self.release_notes = tk.Text(notes_frame, height=6, wrap="word", relief="flat", bd=0, padx=10, pady=8, font=("Segoe UI", 10), background=self.card_bg, foreground=self.text_fg, insertbackground=self.text_fg, selectbackground=self.accent)
+        notes_scroll = ttk.Scrollbar(notes_frame, orient="vertical", command=self.release_notes.yview)
+        self.release_notes.configure(yscrollcommand=notes_scroll.set)
+        self.release_notes.pack(side="left", fill="both", expand=True); notes_scroll.pack(side="right", fill="y")
+        self.set_release_notes(tr(self.lang, "Die Versionshinweise werden nach der Update-Prüfung hier angezeigt.", "Release notes will appear here after checking for updates."))
+
+        storage = self.rounded_panel(page, padding=18, pady=0)
+        ttk.Label(storage, text=tr(self.lang, "Datenspeicherort", "Data storage"), style="CardTitle.TLabel").pack(anchor="w")
+        ttk.Label(storage, text=tr(self.lang, "Ausgaben, Einstellungen und der verschlüsselte Notfallordner bleiben in diesem Ordner auf deinem PC:", "Expenses, settings, and the encrypted emergency vault stay in this folder on your PC:"), style="CardSub.TLabel", wraplength=820).pack(anchor="w", pady=(6, 4))
+        ttk.Label(storage, text=str(self.base), style="CardTitle.TLabel", wraplength=820).pack(anchor="w", pady=(2, 10))
+        row = ttk.Frame(storage, style="Card.TFrame"); row.pack(fill="x")
+        self.round_button(row, text=tr(self.lang, "Datenordner öffnen", "Open data folder"), command=self.open_data_folder).pack(side="left")
+        ttk.Label(row, text=tr(self.lang, "Programm-Updates löschen oder verschieben diesen Ordner nicht.", "Program updates do not delete or move this folder."), style="CardSub.TLabel", wraplength=600).pack(side="left", padx=12)
+
+    def set_release_notes(self, text):
+        if not hasattr(self, "release_notes"):
+            return
+        self.release_notes.configure(state="normal")
+        self.release_notes.delete("1.0", "end")
+        self.release_notes.insert("1.0", text)
+        self.release_notes.configure(state="disabled")
+
+    def save_update_settings(self):
+        self.settings["auto_update"] = bool(self.auto_update_var.get())
+        self.save_settings()
+
+    def open_data_folder(self):
+        try:
+            self.base.mkdir(parents=True, exist_ok=True)
+            if sys.platform == "win32":
+                os.startfile(str(self.base))
+            else:
+                webbrowser.open(self.base.as_uri())
+        except Exception as exc:
+            messagebox.showerror(APP, tr(self.lang, f"Datenordner konnte nicht geöffnet werden: {exc}", f"Could not open the data folder: {exc}"))
+
+    @staticmethod
+    def version_tuple(version):
+        parts = re.findall(r"\d+", str(version))[:4]
+        return tuple(int(part) for part in parts)
+
+    def check_updates(self, automatic=True):
+        if automatic and not self.settings.get("auto_update", True):
+            return
+        if self.update_check_in_progress:
+            return
+        self.update_check_in_progress = True
+        if hasattr(self, "update_status"):
+            self.update_status.configure(text=tr(self.lang, "Suche nach Updates auf GitHub …", "Checking GitHub for updates …"))
+
         def worker():
             try:
-                req=urllib.request.Request(f"https://api.github.com/repos/{REPO}/releases/latest",headers={"User-Agent":"LifeTools-Updater"})
-                with urllib.request.urlopen(req,timeout=3) as response:data=json.loads(response.read().decode())
-                latest=data.get("tag_name","").lstrip("v")
-                if latest and latest!=VERSION:
-                    self.after(0,lambda:self.offer_update(latest,data.get("html_url","https://github.com/"+REPO+"/releases")))
-            except Exception:pass
-        threading.Thread(target=worker,daemon=True).start()
+                req = urllib.request.Request(f"https://api.github.com/repos/{REPO}/releases/latest", headers={"User-Agent": f"LifeTools/{VERSION}", "Accept": "application/vnd.github+json"})
+                with urllib.request.urlopen(req, timeout=15) as response:
+                    release = json.loads(response.read().decode("utf-8"))
+                latest = release.get("tag_name", "").lstrip("vV")
+                if not latest or not self.version_tuple(latest):
+                    raise ValueError("GitHub hat keine gültige Versionsnummer geliefert.")
+                if self.version_tuple(latest) > self.version_tuple(VERSION):
+                    self.after(0, lambda result=release: self.show_update_available(result))
+                else:
+                    self.after(0, lambda result=release: self.show_up_to_date(result))
+            except Exception as exc:
+                self.after(0, lambda error=str(exc): self.show_update_error(error))
+            finally:
+                self.update_check_in_progress = False
 
-    def offer_update(self,version,url):
-        if messagebox.askyesno(APP,tr(self.lang,f"Version {version} ist verfügbar. Release-Seite öffnen?","Version {version} is available. Open release page?")):webbrowser.open(url)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def show_update_available(self, release):
+        self.latest_release = release
+        version = release.get("tag_name", "").lstrip("vV")
+        self.update_status.configure(text=tr(self.lang, f"Neue Version {version} ist verfügbar (installiert: {VERSION}). Lies die Änderungen unten.", f"Version {version} is available (installed: {VERSION}). Review the changes below."))
+        notes = (release.get("body") or "").strip()
+        if not notes:
+            notes = tr(self.lang, "Für diese Version wurden noch keine Änderungshinweise veröffentlicht. Öffne die Release-Seite für weitere Informationen.", "No release notes have been published for this version yet. Open the release page for details.")
+        self.set_release_notes(notes)
+        self.install_update_button.configure(state="normal")
+        self.status.configure(text=tr(self.lang, f"● Update {version} verfügbar · Einstellungen öffnen", f"● Update {version} available · open Settings"))
+
+    def show_up_to_date(self, release):
+        self.latest_release = release
+        latest = release.get("tag_name", "").lstrip("vV")
+        self.update_status.configure(text=tr(self.lang, f"Du verwendest LifeTools {VERSION}; die neueste Version ist {latest}.", f"You're using LifeTools {VERSION}; the latest version is {latest}."))
+        notes = (release.get("body") or "").strip() or tr(self.lang, "Keine Änderungshinweise verfügbar.", "No release notes available.")
+        self.set_release_notes(notes)
+        self.install_update_button.configure(state="disabled")
+        self.status.configure(text=tr(self.lang, "● LifeTools ist aktuell", "● LifeTools is up to date"))
+
+    def show_update_error(self, error):
+        self.update_status.configure(text=tr(self.lang, "Update-Prüfung nicht möglich. Prüfe deine Internetverbindung und versuche es erneut.", "Couldn't check for updates. Check your internet connection and try again."))
+        self.set_release_notes(tr(self.lang, f"Fehlerdetails: {error}", f"Error details: {error}"))
+        self.status.configure(text=tr(self.lang, "● Offline nutzbar · Update-Prüfung fehlgeschlagen", "● Works offline · update check failed"))
+
+    def open_release_page(self):
+        url = (self.latest_release or {}).get("html_url", f"https://github.com/{REPO}/releases")
+        webbrowser.open(url)
+
+    def download_update(self):
+        release = self.latest_release
+        if not release:
+            return
+        asset = next((item for item in release.get("assets", []) if item.get("name") == "LifeTools-Setup.exe"), None)
+        if not asset:
+            messagebox.showerror(APP, tr(self.lang, "Der Release enthält keinen LifeTools-Installer.", "This release does not contain the LifeTools installer."))
+            return
+        url = asset.get("browser_download_url", "")
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme != "https" or parsed.hostname != "github.com":
+            messagebox.showerror(APP, tr(self.lang, "Der Download-Link ist ungültig.", "The download link is not valid."))
+            return
+        self.install_update_button.configure(state="disabled")
+        self.update_status.configure(text=tr(self.lang, "Lade Installer sicher von GitHub herunter …", "Downloading the installer securely from GitHub …"))
+
+        def worker():
+            temp_path = None
+            try:
+                digest = asset.get("digest", "")
+                if not digest.startswith("sha256:") or len(digest.split(":", 1)[1]) != 64:
+                    raise ValueError("GitHub hat keine SHA-256-Prüfsumme für den Installer geliefert.")
+                local_root = Path(os.getenv("LOCALAPPDATA", tempfile.gettempdir())) / APP / "Updates"
+                local_root.mkdir(parents=True, exist_ok=True)
+                safe_version = re.sub(r"[^0-9A-Za-z.-]", "_", release.get("tag_name", "latest"))
+                target = local_root / f"LifeTools-Setup-{safe_version}.exe"
+                temp_path = target.with_suffix(".download")
+                hasher = hashlib.sha256()
+                request = urllib.request.Request(url, headers={"User-Agent": f"LifeTools/{VERSION}"})
+                with urllib.request.urlopen(request, timeout=60) as response, temp_path.open("wb") as output:
+                    while True:
+                        chunk = response.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        output.write(chunk)
+                        hasher.update(chunk)
+                expected = digest.split(":", 1)[1].lower()
+                if hasher.hexdigest().lower() != expected:
+                    raise ValueError("Die SHA-256-Prüfung ist fehlgeschlagen; der Installer wurde nicht gestartet.")
+                os.replace(temp_path, target)
+                self.after(0, lambda path=target: self.update_download_ready(path))
+            except Exception as exc:
+                if temp_path and temp_path.exists():
+                    try: temp_path.unlink()
+                    except OSError: pass
+                self.after(0, lambda error=str(exc): self.update_download_failed(error))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def update_download_failed(self, error):
+        self.install_update_button.configure(state="normal")
+        self.update_status.configure(text=tr(self.lang, "Der Update-Download ist fehlgeschlagen.", "The update download failed."))
+        messagebox.showerror(APP, tr(self.lang, f"Das Update konnte nicht sicher heruntergeladen werden: {error}", f"The update could not be downloaded safely: {error}"))
+
+    def update_download_ready(self, installer):
+        version = (self.latest_release or {}).get("tag_name", "").lstrip("vV")
+        confirmed = messagebox.askyesno(APP, tr(self.lang, f"Version {version} wurde heruntergeladen und geprüft. LifeTools wird geschlossen und aktualisiert. Deine Daten im Ordner {self.base} bleiben erhalten. Jetzt installieren?", f"Version {version} was downloaded and verified. LifeTools will close and update. Your data in {self.base} will be kept. Install now?"))
+        if not confirmed:
+            self.install_update_button.configure(state="normal")
+            self.update_status.configure(text=tr(self.lang, "Update heruntergeladen. Du kannst die Installation später erneut starten.", "Update downloaded. You can start installation later."))
+            return
+        try:
+            subprocess.Popen([str(installer)], close_fds=True)
+            if hasattr(self, "db"):
+                self.db.close()
+            self.destroy()
+        except Exception as exc:
+            self.install_update_button.configure(state="normal")
+            messagebox.showerror(APP, tr(self.lang, f"Der Installer konnte nicht gestartet werden: {exc}", f"The installer could not be started: {exc}"))
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 
 LifeTools is a small Windows desktop app for everyday tasks. The application is designed to run without administrator rights and stores its data in the current user's AppData folder. Most functions work offline; internet access is used only to check GitHub for a newer release.
 
-The interface uses a modern Windows 11-inspired Sun Valley theme and follows the current Windows light/dark app preference at startup.
+The interface uses a modern, rounded Windows 11-inspired theme and follows the current Windows light/dark app preference at startup.
 
 ## First version
 
@@ -13,6 +13,9 @@ The interface uses a modern Windows 11-inspired Sun Valley theme and follows the
 - Duplicate detection by file size and SHA-256; never deletes files
 - Downloads organizer with preview and explicit confirmation before moving; never deletes files
 - First-run language choice (German/English) and per-user setup
+- In-app settings page with automatic/manual update checks, version comparison, and release notes
+- Verified GitHub installer download and user-confirmed in-place update
+- Dedicated data folder shown in Settings; program updates leave it untouched
 
 **Limitations:** This build installs only for the current Windows user. Installing for every user normally requires administrator privileges and is intentionally not offered. Reminders only work while the app is open. The vault password cannot be reset; keep a secure backup of it. The expense database itself is local but not encrypted.
 
@@ -27,4 +30,4 @@ py -m PyInstaller --noconfirm --onefile --windowed --name LifeTools --collect-al
 
 ## Data location
 
-`%APPDATA%\LifeTools\` (settings, expense database, encrypted emergency-vault file).
+`%APPDATA%\LifeTools\` (settings, expense database, encrypted emergency-vault file). The installer is kept separately under `%LOCALAPPDATA%\Programs\LifeTools\`; updating program files does not delete the data folder.
